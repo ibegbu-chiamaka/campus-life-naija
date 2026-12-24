@@ -22,6 +22,7 @@ import {
   type AccommodationType, type Character, type ChatMessage, type NeedKey, type SaveState,
 } from './game/data';
 import { supabase, supabaseConfigured } from './lib/supabase';
+import { touchProfile, trackEvent } from './lib/tracking';
 import { startMusic, stopMusic } from './lib/music';
 
 type Screen = 'menu' | 'intro' | 'create' | 'game';
@@ -91,12 +92,31 @@ export function ensureDailyWeekly(s: SaveState) {
   }
 }
 
-function loadStoredSave(): SaveState | null {
+/**
+ * Legacy device save from before guest progress became session-only.
+ * It is never loaded silently: the menu offers to continue it as a guest
+ * session, claim it into a cloud account, or discard it.
+ */
+function loadLegacySave(): SaveState | null {
   try {
     const raw = localStorage.getItem(SAVE_KEY);
     if (!raw) return null;
     return migrateSave(JSON.parse(raw));
   } catch { return null; }
+}
+
+/** Set when a player asked to claim a device/guest save into their account.
+ *  Only the intent flag persists — never gameplay progress for guests. */
+const CLAIM_KEY = 'campus-life-naija-claim-save';
+
+/** Compare saves ignoring volatile clock/position fields. */
+function sameSave(a: SaveState | null, b: SaveState | null): boolean {
+  if (!a || !b) return false;
+  const strip = (x: SaveState) => {
+    const { savedAt: _s, minutes: _m, pos: _p, interior: _i, ...rest } = x;
+    return JSON.stringify(rest);
+  };
+  return strip(a) === strip(b);
 }
 
 const defaultCharacter: Character = {
@@ -109,7 +129,12 @@ const defaultCharacter: Character = {
 export default function App() {
   const [screen, setScreen] = useState<Screen>('menu');
   const [save, setSave] = useState<SaveState | null>(null);
-  const [hasSave, setHasSave] = useState(() => loadStoredSave() !== null);
+  // Guest progress lives in memory only (this tab session). A legacy device
+  // save, if one exists, waits for the player's explicit choice on the menu.
+  const [legacySave, setLegacySave] = useState<SaveState | null>(() => loadLegacySave());
+  const [authReady, setAuthReady] = useState(!supabaseConfigured);
+  const [cloudStatus, setCloudStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [gameSessionKey, setGameSessionKey] = useState(0);
   const [draft, setDraft] = useState<Character>(defaultCharacter);
   const [introStep, setIntroStep] = useState(0);
   const [panel, setPanel] = useState<Panel>(null);
@@ -155,6 +180,19 @@ export default function App() {
   panelRef.current = panel;
   saveRef.current = save;
   nearbyRef.current = nearby;
+  const screenRef = useRef<Screen>('menu');
+  screenRef.current = screen;
+  const legacyRef = useRef<SaveState | null>(legacySave);
+  legacyRef.current = legacySave;
+  const cloudUserIdRef = useRef<string | null>(null);
+  const lastResolvedUserRef = useRef<string | null>(null);
+  const resolvingRef = useRef(false);
+  const sessionStartedRef = useRef(false);
+  const profileTouchedRef = useRef<Set<string>>(new Set());
+  const day2PromptRef = useRef(false);
+  const cloudTimerRef = useRef<number | null>(null);
+  const lastUploadedRef = useRef('');
+  const hasSave = Boolean(save);
   const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt || designTask || campusEvent);
   modalRef.current = modalOpen;
 
@@ -181,6 +219,158 @@ export default function App() {
       o.start(); o.stop(ctx.currentTime + 0.09);
     } catch { /* sound is optional */ }
   }, [sound]);
+
+  // ── Cloud persistence + tracking ──────────────────────────────────────────
+  const trackSessionStarted = useCallback((signedIn: boolean, userId: string | null) => {
+    if (sessionStartedRef.current) return;
+    sessionStartedRef.current = true;
+    trackEvent('session_started', { signed_in: signedIn }, userId);
+  }, []);
+
+  const uploadCloudSave = useCallback(async (
+    toUpload?: SaveState, force = false,
+  ): Promise<boolean> => {
+    const userId = cloudUserIdRef.current;
+    const current = toUpload ?? saveRef.current;
+    if (!supabase || !userId || !current) return false;
+    const payload = JSON.stringify(current);
+    if (!force && payload === lastUploadedRef.current) return true;
+    setCloudStatus('saving');
+    try {
+      const { error } = await supabase.from('player_saves').upsert({
+        user_id: userId, save_data: current, day: current.day, money: current.money,
+      });
+      if (error) { setCloudStatus('error'); return false; }
+      lastUploadedRef.current = payload;
+      setCloudStatus('saved');
+      return true;
+    } catch {
+      setCloudStatus('error');
+      return false;
+    }
+  }, []);
+
+  /** Adopt a save into memory (guest session or cloud), remounting Phaser
+   *  if a game is already running with a different character. */
+  const adoptSave = useCallback((next: SaveState) => {
+    saveRef.current = next;
+    setSave(next);
+    setInteriorId(next.interior?.buildingId ?? null);
+    if (screenRef.current === 'game') setGameSessionKey((k) => k + 1);
+  }, []);
+
+  const clearLegacy = useCallback(() => {
+    try {
+      localStorage.removeItem(SAVE_KEY);
+      localStorage.removeItem(CLAIM_KEY);
+    } catch { /* storage unavailable */ }
+    legacyRef.current = null;
+    setLegacySave(null);
+  }, []);
+
+  /**
+   * A signed-in session appeared (page load, magic-link return, or sign-in
+   * in another tab). Fetch the cloud save and reconcile with any legacy
+   * device save / current guest session — never silently losing either.
+   */
+  const resolveSignedIn = useCallback(async (
+    user: { id: string; email?: string | null }, event: string, force = false,
+  ) => {
+    if (!supabase) return;
+    cloudUserIdRef.current = user.id;
+    setCloudUser(user.email ?? null);
+    if (event === 'SIGNED_IN') trackEvent('signed_in', {}, user.id);
+    trackSessionStarted(true, user.id);
+    if (!profileTouchedRef.current.has(user.id)) {
+      profileTouchedRef.current.add(user.id);
+      void touchProfile(user.id);
+    }
+    if (resolvingRef.current) return;
+    if (!force && lastResolvedUserRef.current === user.id) { setAuthReady(true); return; }
+    resolvingRef.current = true;
+    try {
+      const { data: row, error } = await supabase.from('player_saves')
+        .select('save_data').eq('user_id', user.id).maybeSingle();
+      if (error) {
+        setCloudStatus('error');
+        setCloudMsg(`Could not reach your cloud save: ${error.message}`);
+        return;
+      }
+      const cloudSave = migrateSave(row?.save_data);
+      const legacy = legacyRef.current ?? loadLegacySave();
+      const claim = (() => {
+        try { return localStorage.getItem(CLAIM_KEY) === '1'; } catch { return false; }
+      })();
+      lastResolvedUserRef.current = user.id;
+
+      if (legacy) {
+        if (!cloudSave) {
+          // Claimed (or simply signed in) with no cloud save yet: upload it.
+          adoptSave(legacy);
+          if (await uploadCloudSave(legacy, true)) {
+            clearLegacy();
+            toast('☁️ Your saved story is now in the cloud — it will follow your account.');
+          } else {
+            setCloudMsg('Cloud upload failed — your device save is untouched. Check your connection and try again.');
+          }
+        } else if (claim && !sameSave(legacy, cloudSave)) {
+          if (window.confirm(
+            'You already have a cloud save. Replace it with the save from this device/session? '
+            + 'Choose Cancel to keep your cloud save instead.')) {
+            adoptSave(legacy);
+            if (await uploadCloudSave(legacy, true)) {
+              clearLegacy();
+              toast('☁️ Device save uploaded — it is now your cloud save.');
+            }
+          } else {
+            adoptSave(cloudSave);
+            lastUploadedRef.current = JSON.stringify(cloudSave);
+            setCloudStatus('saved');
+            clearLegacy();
+            trackEvent('cloud_save_loaded', {}, user.id);
+            toast(`☁️ Cloud save kept — welcome back, ${cloudSave.character.nickname}!`);
+          }
+        } else {
+          // Signed in with a cloud save: cloud wins over the old device copy.
+          adoptSave(cloudSave);
+          lastUploadedRef.current = JSON.stringify(cloudSave);
+          setCloudStatus('saved');
+          clearLegacy();
+          trackEvent('cloud_save_loaded', {}, user.id);
+          toast('☁️ Signed in — your cloud save is loaded. The old save on this device was removed.');
+        }
+        return;
+      }
+
+      const current = saveRef.current;
+      if (current && cloudSave && !sameSave(current, cloudSave)) {
+        // Guest session in progress, account already has a different story.
+        if (window.confirm(
+          'Upload your current guest session to the cloud, replacing your existing cloud save? '
+          + 'Choose Cancel to load your cloud save instead.')) {
+          await uploadCloudSave(current, true);
+          toast('☁️ Guest session saved to your cloud account.');
+        } else {
+          adoptSave(cloudSave);
+          lastUploadedRef.current = JSON.stringify(cloudSave);
+          setCloudStatus('saved');
+          trackEvent('cloud_save_loaded', {}, user.id);
+          toast(`☁️ Cloud save loaded — welcome back, ${cloudSave.character.nickname}!`);
+        }
+      } else if (current) {
+        await uploadCloudSave(current, true);
+        if (!cloudSave) toast('☁️ Your story is now saved to the cloud.');
+      } else if (cloudSave) {
+        adoptSave(cloudSave);
+        lastUploadedRef.current = JSON.stringify(cloudSave);
+        setCloudStatus('saved');
+        trackEvent('cloud_save_loaded', {}, user.id);
+      }
+    } finally {
+      resolvingRef.current = false;
+      setAuthReady(true);
+    }
+  }, [adoptSave, clearLegacy, toast, trackSessionStarted, uploadCloudSave]);
 
   // ── Core effect / mission engine ──────────────────────────────────────────
   const missionMet = (s: SaveState, id: string): boolean => {
@@ -314,6 +504,14 @@ export default function App() {
           `Tomorrow at ${tomorrowEv.def.locationName}${tomorrowEv.def.cost ? `, entry ${naira(tomorrowEv.def.cost)}` : ', free entry'}. Plan your outfit!`);
       }
       ensureDailyWeekly(s);
+      // Guest save prompt on waking up on Day 2 (once per tab session).
+      if (s.day === 2 && !cloudUserIdRef.current && !day2PromptRef.current) {
+        day2PromptRef.current = true;
+        pushNotification(s, '☁️', 'Save your story',
+          'You are playing as a guest — refreshing or closing this tab starts you afresh. '
+          + 'Sign in from your Profile to keep your progress in the cloud.');
+        setTimeout(() => toast('☁️ Day 2 already! Sign in (Profile) to save your progress — guest play resets on refresh.'), 1200);
+      }
       // Choice storyline (Phase 11) — from Day 3, unseen ones only
       const unseen = STORYLINES.filter((st) => !(s.storylinesSeen ?? []).includes(st.id));
       if (s.day >= 3 && unseen.length && Math.random() < 0.5) {
@@ -412,12 +610,40 @@ export default function App() {
   }, [toast]);
 
   // ── Persistence ───────────────────────────────────────────────────────────
+  // Guests: progress lives in memory only — refresh/close starts afresh.
+  // Signed in: autosave to cloud, throttled (the clock ticks every second,
+  // so this schedules at most one upload per window with the latest state).
   useEffect(() => {
-    if (save) {
-      localStorage.setItem(SAVE_KEY, JSON.stringify(save));
-      setHasSave(true);
-    }
-  }, [save]);
+    if (!save || !cloudUserIdRef.current) return;
+    if (cloudTimerRef.current !== null) return;
+    cloudTimerRef.current = window.setTimeout(() => {
+      cloudTimerRef.current = null;
+      void uploadCloudSave();
+    }, 4000);
+  }, [save, uploadCloudSave]);
+
+  // Best-effort cloud flush when the tab hides/closes; warn guests instead.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden' && cloudUserIdRef.current) {
+        void uploadCloudSave(undefined, true);
+      }
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (cloudUserIdRef.current) {
+        void uploadCloudSave(undefined, true);
+      } else if (saveRef.current) {
+        e.preventDefault();
+        e.returnValue = 'You are playing as a guest — your progress will be lost. Sign in to save it to the cloud.';
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [uploadCloudSave]);
 
   useEffect(() => {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ sound, music }));
@@ -443,11 +669,28 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!supabase) return;
-    supabase.auth.getSession().then(({ data }) => setCloudUser(data.session?.user.email ?? null));
-    const { data } = supabase.auth.onAuthStateChange((_e, session) =>
-      setCloudUser(session?.user.email ?? null));
+    if (!supabase) { trackSessionStarted(false, null); return; }
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      const user = session?.user ?? null;
+      if (!user) {
+        cloudUserIdRef.current = null;
+        setCloudUser(null);
+        setCloudStatus('idle');
+        if (event === 'INITIAL_SESSION') {
+          trackSessionStarted(false, null);
+          setAuthReady(true);
+        }
+        return;
+      }
+      if (event === 'TOKEN_REFRESHED') {
+        cloudUserIdRef.current = user.id;
+        setCloudUser(user.email ?? null);
+        return;
+      }
+      void resolveSignedIn(user, event);
+    });
     return () => data.subscription.unsubscribe();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // ── Phaser mount ──────────────────────────────────────────────────────────
@@ -554,7 +797,7 @@ export default function App() {
     return () => { gameRef.current?.destroy(); gameRef.current = null; };
     // Mount once per game session; character/pos changes are handled in-world.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [screen]);
+  }, [screen, gameSessionKey]);
 
   useEffect(() => { gameRef.current?.setPaused(modalOpen); }, [modalOpen]);
 
@@ -626,28 +869,71 @@ export default function App() {
   const startNewGame = () => {
     const character = { ...draft, nickname: draft.nickname.trim() || draft.firstName.trim() };
     const s = newSave(character);
-    localStorage.setItem(SAVE_KEY, JSON.stringify(s));
+    // Guest: memory only. Signed in: cloud autosave picks this up.
+    lastUploadedRef.current = '';
     saveRef.current = s;
     setSave(s);
     setInteriorId(null);
     setPanel(null); setBuildingId(null); setNpcId(null); setEvent(null);
     setScreen('game');
+    trackEvent('character_created', { department: character.department },
+      cloudUserIdRef.current);
     setTimeout(() => toast(`Welcome to Naija State University, ${character.nickname}! Head to the Admin Block to register.`), 800);
+    if (!cloudUserIdRef.current && supabaseConfigured) {
+      setTimeout(() => toast('👤 Playing as guest — progress resets if you refresh or close this tab. Sign in from your Profile to save your story ☁️'), 3400);
+    }
   };
 
   const continueGame = () => {
-    const s = loadStoredSave();
-    if (!s) { toast('No saved game found on this device.'); setHasSave(false); return; }
-    saveRef.current = s;
-    setSave(s);
+    // In-session save only: guest session in this tab, or the cloud save
+    // fetched after sign-in. After a refresh, guests have nothing to resume.
+    const s = saveRef.current;
+    if (!s) {
+      toast(cloudUser
+        ? 'No cloud save yet — start a New Game and it will save to your account.'
+        : 'No guest session to continue — sign in to load your cloud save, or start a New Game.');
+      return;
+    }
     setInteriorId(s.interior?.buildingId ?? null);
     setScreen('game');
   };
 
-  const resetSave = () => {
-    if (!window.confirm('Delete your saved game on this device? This cannot be undone.')) return;
-    localStorage.removeItem(SAVE_KEY);
-    setHasSave(false);
+  // ── Legacy device save choices (menu notice) ──────────────────────────────
+  const continueLegacyAsGuest = () => {
+    const legacy = legacyRef.current;
+    if (!legacy) return;
+    clearLegacy();
+    adoptSave(legacy);
+    setScreen('game');
+    setTimeout(() => toast('👤 Continuing as guest — this story now lives in this tab only. Sign in from your Profile to keep it ☁️'), 600);
+  };
+
+  const claimLegacyToCloud = () => {
+    try { localStorage.setItem(CLAIM_KEY, '1'); } catch { /* storage unavailable */ }
+    setCloudMsg('Sign in and we will move this save into your cloud account.');
+    setShowCloud(true);
+  };
+
+  const discardLegacy = () => {
+    if (!window.confirm('Discard the saved game on this device? This cannot be undone.')) return;
+    clearLegacy();
+    toast('Device save discarded. Fresh admission, fresh story.');
+  };
+
+  const resetSave = async () => {
+    const signedIn = Boolean(cloudUserIdRef.current);
+    if (!window.confirm(signedIn
+      ? 'Delete your cloud save and current session? This cannot be undone.'
+      : 'Delete your current guest session? This cannot be undone.')) return;
+    if (supabase && cloudUserIdRef.current) {
+      try {
+        await supabase.from('player_saves').delete().eq('user_id', cloudUserIdRef.current);
+      } catch { /* still clear locally */ }
+    }
+    clearLegacy();
+    lastUploadedRef.current = '';
+    setCloudStatus(signedIn ? 'idle' : cloudStatus);
+    saveRef.current = null;
     setSave(null);
     setShowSettings(false);
     setPanel(null);
@@ -663,6 +949,20 @@ export default function App() {
       setCloudMsg('Please enter a valid email address.');
       return;
     }
+    // Clicking the magic link reloads the page, which would end a guest
+    // session — so a guest with progress stashes it as a pending claim.
+    // It is uploaded (or confirmed against an existing cloud save) right
+    // after sign-in, then removed from the device. Guests who never ask
+    // to sign in keep nothing on the device.
+    const current = saveRef.current;
+    if (current && !cloudUserIdRef.current) {
+      try {
+        localStorage.setItem(SAVE_KEY, JSON.stringify(current));
+        localStorage.setItem(CLAIM_KEY, '1');
+        legacyRef.current = current;
+        setLegacySave(current);
+      } catch { /* storage unavailable — sign-in still proceeds */ }
+    }
     setCloudBusy(true);
     const { error } = await supabase.auth.signInWithOtp({
       email,
@@ -671,48 +971,37 @@ export default function App() {
     setCloudBusy(false);
     setCloudMsg(error
       ? `Could not send the link: ${error.message}`
-      : 'Check your email for the sign-in link 📧 — clicking it brings you back here, signed in.');
+      : 'Check your email for the sign-in link 📧 — clicking it brings you back here, signed in'
+        + (current ? ', and your current story moves to the cloud.' : '.'));
   };
 
   const saveToCloud = async () => {
-    if (!supabase || !saveRef.current) return;
+    if (!supabase || !saveRef.current || !cloudUserIdRef.current) return;
     setCloudBusy(true);
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) { setCloudBusy(false); setCloudMsg('Please sign in again.'); return; }
-    const { error } = await supabase.from('player_saves').upsert({
-      user_id: data.user.id, save_data: saveRef.current,
-      day: saveRef.current.day, money: saveRef.current.money,
-    });
+    const ok = await uploadCloudSave(undefined, true);
     setCloudBusy(false);
-    setCloudMsg(error ? `Cloud save failed: ${error.message}` : 'Saved to the cloud ☁️');
+    setCloudMsg(ok ? 'Saved to the cloud ☁️' : 'Cloud save failed — check your connection and try again.');
   };
 
   const loadFromCloud = async () => {
-    if (!supabase) return;
+    if (!supabase || !cloudUserIdRef.current) return;
     setCloudBusy(true);
-    const { data } = await supabase.auth.getUser();
-    if (!data.user) { setCloudBusy(false); setCloudMsg('Please sign in again.'); return; }
     const { data: row, error } = await supabase.from('player_saves')
-      .select('save_data').eq('user_id', data.user.id).maybeSingle();
+      .select('save_data').eq('user_id', cloudUserIdRef.current).maybeSingle();
     setCloudBusy(false);
     if (error) { setCloudMsg(`Could not load cloud save: ${error.message}`); return; }
-    const cloudSave = migrateSave(row?.save_data) ?? undefined;
+    const cloudSave = migrateSave(row?.save_data);
     if (!cloudSave) {
-      setCloudMsg('No cloud save found for this account yet — start a New Game, then Save to cloud from your Profile.');
+      setCloudMsg('No cloud save found for this account yet — start a New Game and it will autosave to your account.');
       return;
     }
-    const local = loadStoredSave();
-    if (local && JSON.stringify(local) !== JSON.stringify(cloudSave)
-      && !window.confirm('You have a save on this device. Replace it with your cloud save?')) return;
-    localStorage.setItem(SAVE_KEY, JSON.stringify(cloudSave));
-    setHasSave(true);
-    if (screen === 'game') {
-      // Phaser is already mounted with the old character — reload to swap.
-      setCloudMsg('Cloud save loaded — reloading…');
-      setTimeout(() => window.location.reload(), 700);
-      return;
-    }
-    setSave(cloudSave);
+    const current = saveRef.current;
+    if (current && !sameSave(current, cloudSave)
+      && !window.confirm('Replace your current session with your cloud save? Unsaved guest progress will be lost.')) return;
+    adoptSave(cloudSave);
+    lastUploadedRef.current = JSON.stringify(cloudSave);
+    setCloudStatus('saved');
+    trackEvent('cloud_save_loaded', {}, cloudUserIdRef.current);
     setShowCloud(false);
     setPanel(null); setBuildingId(null); setNpcId(null); setEvent(null);
     setScreen('game');
@@ -721,9 +1010,17 @@ export default function App() {
 
   const signOutCloud = async () => {
     if (!supabase) return;
+    if (!window.confirm(
+      'Sign out? Your progress is safe in the cloud, but this tab becomes a guest session — '
+      + 'refreshing or closing it will start afresh.')) return;
+    await uploadCloudSave(undefined, true);
     await supabase.auth.signOut();
+    cloudUserIdRef.current = null;
+    lastResolvedUserRef.current = null;
     setCloudUser(null);
-    setCloudMsg('Signed out. Your save on this device is untouched.');
+    setCloudStatus('idle');
+    setCloudMsg('Signed out. You are now playing as a guest in this tab — your cloud save is safe on your account.');
+    toast('👤 Signed out — guest session. Refreshing now would start afresh; sign in to resume your cloud story.');
   };
 
   // ── Impromptu test / quiz ─────────────────────────────────────────────────
@@ -1377,9 +1674,32 @@ export default function App() {
                 make friends, manage your allowance and survive first semester —
                 one decision at a time.
               </p>
+              {authReady && legacySave && (
+                <div className="legacy-notice" role="alert">
+                  <strong>💾 Saved story found on this device</strong>
+                  <p>
+                    {legacySave.character.nickname} · Day {legacySave.day}. Guest progress is no
+                    longer saved on this device — refreshing or closing the tab starts afresh.
+                    Only signed-in cloud saves persist. What should happen to this save?
+                  </p>
+                  <div className="row gap wrap">
+                    <button className="btn" onClick={continueLegacyAsGuest}>
+                      ▶ Continue as guest (this tab only)
+                    </button>
+                    {supabaseConfigured && !cloudUser && (
+                      <button className="btn primary" onClick={claimLegacyToCloud}>
+                        ☁️ Sign in to save it to cloud
+                      </button>
+                    )}
+                    <button className="btn ghost" onClick={discardLegacy}>Discard</button>
+                  </div>
+                </div>
+              )}
               <div className="menu-actions">
                 <button className="btn primary big" onClick={() => {
-                  if (hasSave && !window.confirm('Start a new game? Your current save will be replaced when you finish creating your character.')) return;
+                  if (hasSave && !window.confirm(cloudUser
+                    ? 'Start a new game? Your cloud save will be replaced when you finish creating your character.'
+                    : 'Start a new game? Your current guest session will be replaced when you finish creating your character.')) return;
                   setIntroStep(0); setScreen('intro');
                 }}>🎓 New Game</button>
                 <button className="btn big" disabled={!hasSave} onClick={continueGame}>
@@ -1387,16 +1707,19 @@ export default function App() {
                 </button>
                 {supabaseConfigured && (
                   <button className="btn big" onClick={() => { setCloudMsg(''); setShowCloud(true); }}>
-                    ☁️ {cloudUser ? 'Load cloud save' : 'Sign in / Load cloud save'}
+                    ☁️ {cloudUser ? 'Cloud save' : 'Sign in / Load cloud save'}
                   </button>
                 )}
                 <button className="btn big ghost" onClick={() => setShowSettings(true)}>⚙ Settings</button>
               </div>
-              {cloudUser && <p className="fineprint">☁️ Signed in as {cloudUser}</p>}
-              <p className="fineprint">
-                Plays free as guest — progress saves on this device.
-                {supabaseConfigured ? ' Sign in to load your cloud save on any device.' : ''}
-              </p>
+              {cloudUser
+                ? <p className="fineprint">☁️ Signed in as {cloudUser} — your story autosaves to the cloud.</p>
+                : authReady && (
+                  <p className="fineprint">
+                    👤 Playing as guest — progress won't be saved after refresh.
+                    {supabaseConfigured ? ' Sign in to keep your story.' : ''}
+                  </p>
+                )}
             </div>
           </main>
         )}
@@ -1439,7 +1762,7 @@ export default function App() {
 
         {showSettings && (
           <SettingsModal sound={sound} setSound={setSound} music={music} setMusic={toggleMusic}
-            hasSave={hasSave} onReset={resetSave} onClose={() => setShowSettings(false)} />
+            hasSave={hasSave} cloudUser={cloudUser} onReset={resetSave} onClose={() => setShowSettings(false)} />
         )}
         {showCloud && supabaseConfigured && (
           <section className="panel" role="dialog" aria-label="Cloud save sign in">
@@ -1448,7 +1771,8 @@ export default function App() {
               <h2>☁️ Cloud save</h2>
               {cloudUser ? (
                 <div className="stack">
-                  <p className="muted">Signed in as <strong>{cloudUser}</strong>.</p>
+                  <p className="muted">Signed in as <strong>{cloudUser}</strong>. Your story
+                  autosaves to the cloud{hasSave ? ' — Continue resumes it' : ''}.</p>
                   <button className="btn primary" disabled={cloudBusy} onClick={loadFromCloud}>
                     {cloudBusy ? 'Loading…' : 'Load cloud save & play'}
                   </button>
@@ -1456,8 +1780,9 @@ export default function App() {
                 </div>
               ) : (
                 <div className="stack">
-                  <p className="muted">Returning student? Sign in with your email and we'll send you a
-                  magic sign-in link — no password needed. Then you can load your cloud save here.</p>
+                  <p className="muted">Sign in with your email and we'll send you a magic sign-in
+                  link — no password needed. Signed-in stories autosave to the cloud and follow
+                  you to any device. Guest play resets when you refresh or close the tab.</p>
                   <input type="email" placeholder="you@example.com" value={cloudEmail}
                     onChange={(e) => setCloudEmail(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') void sendMagicLink(); }} />
@@ -1482,7 +1807,7 @@ export default function App() {
   // ── In-game ───────────────────────────────────────────────────────────────
   return (
     <div className={`shell game-shell${modalOpen ? ' modal-open' : ''}`}>
-      <div className="canvas-host" ref={canvasHostRef} />
+      <div className="canvas-host" key={gameSessionKey} ref={canvasHostRef} />
 
       {/* HUD */}
       <header className="hud-top">
@@ -1503,6 +1828,19 @@ export default function App() {
           <small>Wallet</small>
         </button>
       </header>
+
+      {cloudUser ? (
+        <div className="save-badge cloud" role="status">
+          {cloudStatus === 'saving' ? '☁️ Saving to cloud…'
+            : cloudStatus === 'error' ? '⚠️ Cloud save failed — check your connection'
+            : `☁️ Saved to cloud · ${cloudUser}`}
+        </div>
+      ) : (
+        <button className="save-badge guest" onClick={() => setPanel('profile')}
+          title="Sign in to save your progress">
+          👤 Guest — progress not saved after refresh · Sign in to save
+        </button>
+      )}
 
       <aside className="needs-card" aria-label="Student needs">
         {(Object.keys(NEED_LABELS) as NeedKey[]).map((k) => {
@@ -1613,11 +1951,12 @@ export default function App() {
                 <button className="btn" onClick={() => { setBagTab('wardrobe'); setPanel('inventory'); }}>👗 Wardrobe</button>
                 <button className="btn" onClick={() => { setBagTab('shop'); setPanel('inventory'); }}>🛍️ Shop</button>
               </div>
-              <h3>Cloud save (optional)</h3>
+              <h3>☁️ Cloud save</h3>
               {supabaseConfigured ? (
                 cloudUser ? (
                   <div className="stack">
-                    <p className="muted">Signed in as {cloudUser}. Guest save on this device stays active too.</p>
+                    <p className="muted">☁️ Saved to cloud · {cloudUser}. Your story autosaves
+                    as you play — refresh or switch devices and Continue resumes it.</p>
                     <div className="row gap wrap">
                       <button className="btn primary" disabled={cloudBusy} onClick={saveToCloud}>Save to cloud</button>
                       <button className="btn" disabled={cloudBusy} onClick={loadFromCloud}>Load from cloud</button>
@@ -1626,7 +1965,9 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="stack">
-                    <p className="muted">Sign in with a magic link to back up your progress.</p>
+                    <p className="muted">👤 You are playing as a guest — refreshing or closing
+                    this tab starts you afresh. Sign in with a magic link and this story moves
+                    to the cloud, saved automatically from then on.</p>
                     <div className="row gap wrap">
                       <input type="email" placeholder="you@example.com" value={cloudEmail}
                         onChange={(e) => setCloudEmail(e.target.value)}
@@ -1638,8 +1979,8 @@ export default function App() {
                   </div>
                 )
               ) : (
-                <p className="muted">Not configured on this deployment — guest saving on this device is fully active.
-                See the README to connect a Supabase project.</p>
+                <p className="muted">Cloud save is not configured on this deployment, so this
+                guest session resets on refresh. See the README to connect a Supabase project.</p>
               )}
               {cloudMsg && <p className="muted">{cloudMsg}</p>}
               <h3>Settings</h3>
@@ -1649,7 +1990,9 @@ export default function App() {
                 <button className="btn" onClick={() => { setPanel(null); setScreen('menu'); }}>Main menu</button>
                 <button className="btn danger" onClick={resetSave}>Reset save</button>
               </div>
-              <p className="muted">Progress autosaves on this device. Refresh the page and Continue to resume.</p>
+              <p className="muted">{cloudUser
+                ? 'Progress autosaves to your cloud account. Refresh the page and Continue to resume.'
+                : 'Guest progress lives in this tab only — refresh or close it and you start afresh. Sign in above to keep your story.'}</p>
             </div>
           )}
 
@@ -2234,7 +2577,7 @@ function Toasts({ toasts }: { toasts: { id: string; text: string }[] }) {
 function SettingsModal(props: {
   sound: boolean; setSound: (v: boolean) => void;
   music: boolean; setMusic: (v: boolean) => void;
-  hasSave: boolean; onReset: () => void; onClose: () => void;
+  hasSave: boolean; cloudUser: string | null; onReset: () => void; onClose: () => void;
 }) {
   return (
     <section className="panel" role="dialog" aria-label="Settings">
@@ -2252,7 +2595,9 @@ function SettingsModal(props: {
           (browsers block audio before that).</p>
           <p className="muted">Controls: WASD / arrow keys to move, tap or click to walk somewhere,
           E or the Interact button to talk and enter buildings.</p>
-          <p className="muted">Progress autosaves on this device{props.hasSave ? ' — a save exists' : ''}.</p>
+          <p className="muted">{props.cloudUser
+            ? `☁️ Signed in as ${props.cloudUser} — progress autosaves to the cloud.`
+            : '👤 Playing as guest — progress lives in this tab only and resets on refresh. Sign in to keep your story.'}</p>
           {props.hasSave && <button className="btn danger" onClick={props.onReset}>Reset saved game</button>}
         </div>
       </div>

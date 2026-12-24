@@ -95,3 +95,22 @@ duplicated.
   can be placed/removed in your room; comfort bonus only while placed.
 - **Reputation** stat shown in Profile, earned from missions, events,
   storylines and good test scores.
+
+## Guest/cloud persistence + user tracking update
+
+- **Guests are session-only** (like LLM platforms): progress lives in memory
+  for one tab session; refresh or closing the tab starts afresh. Continue
+  only resumes an in-session guest game or a signed-in cloud save.
+- **Signed-in players** (magic link) get cloud autosave (throttled, plus
+  flush on tab hide/close), auto-load on sign-in, and a "☁️ Saved to cloud"
+  indicator. A guest session in progress uploads on sign-in (confirming
+  before replacing an existing cloud save).
+- **Legacy device saves** are never silently deleted: continue as guest
+  session, claim into a cloud account, or discard. If a cloud save already
+  exists, cloud wins with a notice (unless the player explicitly claimed).
+- **User tracking for the owner**: `profiles.last_seen_at` /
+  `session_count` plus an insert-only `analytics_events` table
+  (session_started guest vs signed-in, character_created by department,
+  signed_in, cloud_save_loaded; no emails/names, players cannot read it).
+  Migration `20261224221000_user_tracking.sql`; queries in `docs/TRACKING.md`.
+  Tracking fails silently until the migration is run.

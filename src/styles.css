@@ -446,3 +446,27 @@ p { line-height: 1.55; }
   .shop-grid { grid-template-columns: 1fr; }
   .panel { width: 96vw; }
 }
+
+/* ── Guest/cloud persistence ─────────────────────────────────────────────── */
+.legacy-notice {
+  text-align: left; background: #fff7e0; border: 2px solid var(--gold);
+  border-radius: 18px; padding: 16px 18px; margin: 0 auto 18px; max-width: 520px;
+  display: grid; gap: 10px;
+}
+.legacy-notice p { margin: 0; color: var(--muted); line-height: 1.5; font-size: 0.92rem; }
+.save-badge {
+  position: absolute; top: calc(74px + env(safe-area-inset-top)); left: 50%;
+  transform: translateX(-50%); z-index: 10; max-width: 94vw;
+  border-radius: 999px; padding: 5px 14px; font-size: 0.74rem; font-weight: 800;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  box-shadow: 0 6px 18px rgba(8,45,28,0.25); transition: opacity 0.15s;
+}
+.save-badge.cloud { background: rgba(11,93,59,0.92); color: #eafff2; }
+.save-badge.guest {
+  background: rgba(255,247,224,0.96); color: #7a5200;
+  border: 2px solid var(--gold); cursor: pointer; font-family: inherit;
+}
+.game-shell.modal-open .save-badge { opacity: 0; pointer-events: none; }
+@media (max-width: 560px) {
+  .save-badge { top: calc(68px + env(safe-area-inset-top)); font-size: 0.68rem; }
+}

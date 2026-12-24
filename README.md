@@ -9,8 +9,8 @@ every decision has a consequence, and every player gets a different story.
 
 Phase 1 is a genuinely playable browser game: **Phaser 3 owns the game world**
 (isometric campus, movement, NPCs, collision), **React owns the interface**
-(menus, character creator, HUD, phone-style panels), and saving works out of
-the box as guest. Supabase cloud save is optional.
+(menus, character creator, HUD, phone-style panels), and guests can play instantly in a single tab session, and signing in
+(Supabase magic link) saves your story to the cloud.
 
 ## What's playable now
 
@@ -62,8 +62,12 @@ the box as guest. Supabase cloud save is optional.
   Missions (story chapters / daily & weekly / events calendar).
 - Random campus events: allowance alerts, cracked phone screen, surprise
   tests, rain, free hostel rice, friends asking to borrow.
-- **Autosave to localStorage** — refresh and Continue exactly where you left
-  off. Optional Supabase magic-link sign-in + cloud save when configured.
+- **Guest vs cloud saving** — like most LLM platforms: guests play in one
+  tab session, and refreshing or closing the tab starts afresh. Sign in
+  (magic link) and your story autosaves to the cloud, following you across
+  devices. Old device saves from before this change can be continued as a
+  guest session, claimed into a cloud account, or discarded — never
+  silently deleted. Only settings (music/sound) persist on the device.
 
 ## Controls
 
@@ -82,8 +86,9 @@ npm run build      # production build into dist/
 npm run preview    # preview the production build
 ```
 
-No environment variables are needed to play — guest mode with local saving is
-the default.
+No environment variables are needed to play — guest mode (single tab
+session, resets on refresh) is the default. Add the Supabase variables
+below to enable sign-in, cloud saving and user tracking.
 
 ## Host it on Vercel
 
@@ -92,7 +97,7 @@ the default.
 2. Framework preset: **Vite** (auto-detected). Build command `npm run build`,
    output directory `dist` (a `vercel.json` with the SPA rewrite is included).
 3. Deploy. The game is live and fully playable as guest immediately.
-4. (Optional, for cloud save) Add the two environment variables below in
+4. (For sign-in + cloud save) Add the two environment variables below in
    **Project → Settings → Environment Variables**, then redeploy.
 
 ## Economy & accommodation (Phases 8–9)
@@ -105,7 +110,7 @@ Hostel/Admin → Accommodation): four housing types with fees that affect
 sleep/comfort/transport, roommate interactions/events, and furniture you
 can buy and see in your room.
 
-## Optional: Supabase cloud save
+## Supabase sign-in, cloud save & user tracking
 
 Use a **new Supabase project created just for this game** — don't reuse
 another app's project.
@@ -129,8 +134,24 @@ another app's project.
 4. **Authentication → URL Configuration** → set the Site URL to your deployed
    URL and add it (plus `http://localhost:5173`) as redirect URLs, so magic
    links land back in the game.
-5. In-game: **Profile → Cloud save** → enter your email, click the magic link,
-   then **Save to cloud / Load from cloud**.
+5. Also run
+   [`supabase/migrations/20261224221000_user_tracking.sql`](supabase/migrations/20261224221000_user_tracking.sql)
+   in the SQL Editor to enable owner analytics (last-seen/session counts +
+   anonymous usage events). The game works fine before you run it —
+   tracking just stays silent.
+6. In-game: **Sign in / Load cloud save** on the menu (or **Profile →
+   Cloud save**) → enter your email → click the magic link. From then on
+   your story autosaves to the cloud; a guest session in progress moves
+   into your account on sign-in.
+
+### Tracking your users
+
+See **[docs/TRACKING.md](docs/TRACKING.md)**: where to see registered
+accounts (Authentication → Users), recently active players (`profiles`
+last-seen/session count), cloud saves (`player_saves`), and ready-made SQL
+for sessions per day, guest vs signed-in, characters created and popular
+departments. Events store no emails or names, and players cannot read the
+analytics table — only you, in the dashboard.
 
 ## Project structure
 
@@ -148,7 +169,8 @@ src/
     questions.ts                 Quiz banks per department + GST
     chatData.ts                  NPC chat seeds/replies, group chat content
     createGame.ts                Phaser boot + React bridge
-  lib/supabase.ts                Optional Supabase client (null in guest mode)
+  lib/supabase.ts                Supabase client (null if env vars absent)
+  lib/tracking.ts                Anonymous usage events + profile last-seen
 supabase/migrations/             Database schema for a fresh Supabase project
 ```
 
