@@ -10,6 +10,7 @@ import {
   type Character, type NeedKey, type SaveState,
 } from './game/data';
 import { supabase, supabaseConfigured } from './lib/supabase';
+import { startMusic, stopMusic } from './lib/music';
 
 type Screen = 'menu' | 'intro' | 'create' | 'game';
 type Panel = 'profile' | 'academics' | 'wallet' | 'friends' | 'inventory' | 'map' | 'missions' | null;
@@ -62,12 +63,21 @@ export default function App() {
   const [nearby, setNearby] = useState<NearbyTarget | null>(null);
   const [toasts, setToasts] = useState<{ id: string; text: string }[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [showCloud, setShowCloud] = useState(false);
   const [sound, setSound] = useState(() => {
     try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}').sound !== false; }
     catch { return true; }
   });
+  const [music, setMusic] = useState(() => {
+    try {
+      const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+      // Migrate old {sound} settings: if sound was off, music starts off too.
+      return s.music !== undefined ? s.music !== false : s.sound !== false;
+    } catch { return true; }
+  });
   const [cloudEmail, setCloudEmail] = useState('');
   const [cloudMsg, setCloudMsg] = useState('');
+  const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudUser, setCloudUser] = useState<string | null>(null);
 
   const canvasHostRef = useRef<HTMLDivElement>(null);
@@ -77,7 +87,7 @@ export default function App() {
   const modalRef = useRef(false);
   saveRef.current = save;
   nearbyRef.current = nearby;
-  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings);
+  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud);
   modalRef.current = modalOpen;
 
   const toast = useCallback((text: string) => {
@@ -187,8 +197,27 @@ export default function App() {
   }, [save]);
 
   useEffect(() => {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ sound }));
-  }, [sound]);
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ sound, music }));
+  }, [sound, music]);
+
+  // Background music: browsers require a user gesture before audio can
+  // start, so begin on the first tap/keypress when music is enabled.
+  useEffect(() => {
+    if (!music) { stopMusic(); return; }
+    const start = () => startMusic();
+    window.addEventListener('pointerdown', start);
+    window.addEventListener('keydown', start);
+    return () => {
+      window.removeEventListener('pointerdown', start);
+      window.removeEventListener('keydown', start);
+    };
+  }, [music]);
+
+  const toggleMusic = (on: boolean) => {
+    setMusic(on);
+    // The settings click itself is a gesture, so this can start at once.
+    if (on) startMusic(); else stopMusic();
+  };
 
   useEffect(() => {
     if (!supabase) return;
@@ -292,6 +321,77 @@ export default function App() {
     toast('Save deleted. Fresh admission, fresh story.');
   };
 
+  // ── Cloud save (shared by menu + profile) ─────────────────────────────────
+  const sendMagicLink = async () => {
+    if (!supabase) return;
+    const email = cloudEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setCloudMsg('Please enter a valid email address.');
+      return;
+    }
+    setCloudBusy(true);
+    const { error } = await supabase.auth.signInWithOtp({
+      email,
+      options: { emailRedirectTo: window.location.origin },
+    });
+    setCloudBusy(false);
+    setCloudMsg(error
+      ? `Could not send the link: ${error.message}`
+      : 'Check your email for the sign-in link 📧 — clicking it brings you back here, signed in.');
+  };
+
+  const saveToCloud = async () => {
+    if (!supabase || !saveRef.current) return;
+    setCloudBusy(true);
+    const { data } = await supabase.auth.getUser();
+    if (!data.user) { setCloudBusy(false); setCloudMsg('Please sign in again.'); return; }
+    const { error } = await supabase.from('player_saves').upsert({
+      user_id: data.user.id, save_data: saveRef.current,
+      day: saveRef.current.day, money: saveRef.current.money,
+    });
+    setCloudBusy(false);
+    setCloudMsg(error ? `Cloud save failed: ${error.message}` : 'Saved to the cloud ☁️');
+  };
+
+  const loadFromCloud = async () => {
+    if (!supabase) return;
+    setCloudBusy(true);
+    const { data } = await supabase.auth.getUser();
+    if (!data.user) { setCloudBusy(false); setCloudMsg('Please sign in again.'); return; }
+    const { data: row, error } = await supabase.from('player_saves')
+      .select('save_data').eq('user_id', data.user.id).maybeSingle();
+    setCloudBusy(false);
+    if (error) { setCloudMsg(`Could not load cloud save: ${error.message}`); return; }
+    const cloudSave = row?.save_data as SaveState | undefined;
+    if (!cloudSave || cloudSave.version !== 1 || !cloudSave.character) {
+      setCloudMsg('No cloud save found for this account yet — start a New Game, then Save to cloud from your Profile.');
+      return;
+    }
+    const local = loadStoredSave();
+    if (local && JSON.stringify(local) !== JSON.stringify(cloudSave)
+      && !window.confirm('You have a save on this device. Replace it with your cloud save?')) return;
+    localStorage.setItem(SAVE_KEY, JSON.stringify(cloudSave));
+    setHasSave(true);
+    if (screen === 'game') {
+      // Phaser is already mounted with the old character — reload to swap.
+      setCloudMsg('Cloud save loaded — reloading…');
+      setTimeout(() => window.location.reload(), 700);
+      return;
+    }
+    setSave(cloudSave);
+    setShowCloud(false);
+    setPanel(null); setBuildingId(null); setNpcId(null); setEvent(null);
+    setScreen('game');
+    setTimeout(() => toast(`☁️ Cloud save loaded — welcome back, ${cloudSave.character.nickname}!`), 600);
+  };
+
+  const signOutCloud = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setCloudUser(null);
+    setCloudMsg('Signed out. Your save on this device is untouched.');
+  };
+
   const building = BUILDINGS.find((b) => b.id === buildingId);
   const npc = NPCS.find((n) => n.id === npcId);
   const mission = save ? MISSIONS[save.missionIndex] : undefined;
@@ -327,11 +427,17 @@ export default function App() {
                 <button className="btn big" disabled={!hasSave} onClick={continueGame}>
                   ▶ Continue{hasSave ? '' : ' (no save yet)'}
                 </button>
+                {supabaseConfigured && (
+                  <button className="btn big" onClick={() => { setCloudMsg(''); setShowCloud(true); }}>
+                    ☁️ {cloudUser ? 'Load cloud save' : 'Sign in / Load cloud save'}
+                  </button>
+                )}
                 <button className="btn big ghost" onClick={() => setShowSettings(true)}>⚙ Settings</button>
               </div>
+              {cloudUser && <p className="fineprint">☁️ Signed in as {cloudUser}</p>}
               <p className="fineprint">
                 Plays free as guest — progress saves on this device.
-                {supabaseConfigured ? ' Cloud save is available in your profile.' : ''}
+                {supabaseConfigured ? ' Sign in to load your cloud save on any device.' : ''}
               </p>
             </div>
           </main>
@@ -374,8 +480,37 @@ export default function App() {
         )}
 
         {showSettings && (
-          <SettingsModal sound={sound} setSound={setSound} hasSave={hasSave}
-            onReset={resetSave} onClose={() => setShowSettings(false)} />
+          <SettingsModal sound={sound} setSound={setSound} music={music} setMusic={toggleMusic}
+            hasSave={hasSave} onReset={resetSave} onClose={() => setShowSettings(false)} />
+        )}
+        {showCloud && supabaseConfigured && (
+          <section className="panel" role="dialog" aria-label="Cloud save sign in">
+            <button className="panel-close" onClick={() => setShowCloud(false)} aria-label="Close">✕</button>
+            <div className="panel-body">
+              <h2>☁️ Cloud save</h2>
+              {cloudUser ? (
+                <div className="stack">
+                  <p className="muted">Signed in as <strong>{cloudUser}</strong>.</p>
+                  <button className="btn primary" disabled={cloudBusy} onClick={loadFromCloud}>
+                    {cloudBusy ? 'Loading…' : 'Load cloud save & play'}
+                  </button>
+                  <button className="btn ghost" disabled={cloudBusy} onClick={signOutCloud}>Sign out</button>
+                </div>
+              ) : (
+                <div className="stack">
+                  <p className="muted">Returning student? Sign in with your email and we'll send you a
+                  magic sign-in link — no password needed. Then you can load your cloud save here.</p>
+                  <input type="email" placeholder="you@example.com" value={cloudEmail}
+                    onChange={(e) => setCloudEmail(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') void sendMagicLink(); }} />
+                  <button className="btn primary" disabled={cloudBusy} onClick={sendMagicLink}>
+                    {cloudBusy ? 'Sending…' : 'Email me a sign-in link'}
+                  </button>
+                </div>
+              )}
+              {cloudMsg && <p className="muted">{cloudMsg}</p>}
+            </div>
+          </section>
         )}
         <Toasts toasts={toasts} />
       </div>
@@ -476,41 +611,22 @@ export default function App() {
                 cloudUser ? (
                   <div className="stack">
                     <p className="muted">Signed in as {cloudUser}. Guest save on this device stays active too.</p>
-                    <div className="row gap">
-                      <button className="btn primary" onClick={async () => {
-                        const { data } = await supabase!.auth.getUser();
-                        if (!data.user) return setCloudMsg('Please sign in again.');
-                        const { error } = await supabase!.from('player_saves').upsert({
-                          user_id: data.user.id, save_data: saveRef.current,
-                          day: saveRef.current?.day, money: saveRef.current?.money,
-                        });
-                        setCloudMsg(error ? `Cloud save failed: ${error.message}` : 'Saved to the cloud ☁️');
-                      }}>Save to cloud</button>
-                      <button className="btn" onClick={async () => {
-                        const { data } = await supabase!.auth.getUser();
-                        if (!data.user) return setCloudMsg('Please sign in again.');
-                        const { data: row, error } = await supabase!.from('player_saves')
-                          .select('save_data').eq('user_id', data.user.id).maybeSingle();
-                        if (error || !row?.save_data) return setCloudMsg('No cloud save found yet.');
-                        localStorage.setItem(SAVE_KEY, JSON.stringify(row.save_data));
-                        setCloudMsg('Cloud save loaded — reloading…');
-                        setTimeout(() => window.location.reload(), 700);
-                      }}>Load from cloud</button>
+                    <div className="row gap wrap">
+                      <button className="btn primary" disabled={cloudBusy} onClick={saveToCloud}>Save to cloud</button>
+                      <button className="btn" disabled={cloudBusy} onClick={loadFromCloud}>Load from cloud</button>
+                      <button className="btn ghost" disabled={cloudBusy} onClick={signOutCloud}>Sign out</button>
                     </div>
                   </div>
                 ) : (
                   <div className="stack">
                     <p className="muted">Sign in with a magic link to back up your progress.</p>
-                    <div className="row gap">
+                    <div className="row gap wrap">
                       <input type="email" placeholder="you@example.com" value={cloudEmail}
-                        onChange={(e) => setCloudEmail(e.target.value)} />
-                      <button className="btn primary" onClick={async () => {
-                        const { error } = await supabase!.auth.signInWithOtp({
-                          email: cloudEmail,
-                          options: { emailRedirectTo: window.location.origin },
-                        });
-                        setCloudMsg(error ? error.message : 'Check your email for the sign-in link 📧');
-                      }}>Email me a link</button>
+                        onChange={(e) => setCloudEmail(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') void sendMagicLink(); }} />
+                      <button className="btn primary" disabled={cloudBusy} onClick={sendMagicLink}>
+                        {cloudBusy ? 'Sending…' : 'Email me a sign-in link'}
+                      </button>
                     </div>
                   </div>
                 )
@@ -521,7 +637,8 @@ export default function App() {
               {cloudMsg && <p className="muted">{cloudMsg}</p>}
               <h3>Settings</h3>
               <div className="row gap wrap">
-                <button className="btn" onClick={() => setSound(!sound)}>Sound: {sound ? 'On 🔊' : 'Off 🔇'}</button>
+                <button className="btn" onClick={() => toggleMusic(!music)}>Music: {music ? 'On 🎵' : 'Off 🔇'}</button>
+                <button className="btn" onClick={() => setSound(!sound)}>Sound effects: {sound ? 'On 🔊' : 'Off 🔇'}</button>
                 <button className="btn" onClick={() => { setPanel(null); setScreen('menu'); }}>Main menu</button>
                 <button className="btn danger" onClick={resetSave}>Reset save</button>
               </div>
@@ -838,8 +955,9 @@ function Toasts({ toasts }: { toasts: { id: string; text: string }[] }) {
 }
 
 function SettingsModal(props: {
-  sound: boolean; setSound: (v: boolean) => void; hasSave: boolean;
-  onReset: () => void; onClose: () => void;
+  sound: boolean; setSound: (v: boolean) => void;
+  music: boolean; setMusic: (v: boolean) => void;
+  hasSave: boolean; onReset: () => void; onClose: () => void;
 }) {
   return (
     <section className="panel" role="dialog" aria-label="Settings">
@@ -847,9 +965,14 @@ function SettingsModal(props: {
       <div className="panel-body">
         <h2>⚙ Settings</h2>
         <div className="stack">
+          <button className="btn" onClick={() => props.setMusic(!props.music)}>
+            Music: {props.music ? 'On 🎵' : 'Off 🔇'}
+          </button>
           <button className="btn" onClick={() => props.setSound(!props.sound)}>
             Sound effects: {props.sound ? 'On 🔊' : 'Off 🔇'}
           </button>
+          <p className="muted">Background music starts after your first tap or keypress
+          (browsers block audio before that).</p>
           <p className="muted">Controls: WASD / arrow keys to move, tap or click to walk somewhere,
           E or the Interact button to talk and enter buildings.</p>
           <p className="muted">Progress autosaves on this device{props.hasSave ? ' — a save exists' : ''}.</p>
