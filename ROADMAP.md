@@ -34,13 +34,15 @@ never rebuild working systems.
 - **Phone chat** — 1:1 chats with all 9 NPCs (keyword-aware replies, typing
   indicator), department class group chat with ambient messages and test
   alerts, and a notifications feed. Unread badges throughout.
-  Real-player messaging is multiplayer and deliberately **not** faked;
-  `supabase/migrations/20261224210000_chat_future.sql` sketches the future
-  tables (not yet activated).
+  Real-player messaging is **not** faked: 🌍 Live Chat (signed-in only,
+  Campus General + department rooms, realtime, presence, report/block)
+  runs on `supabase/migrations/20261224230000_live_chat.sql`, which
+  supersedes the old `20261224210000_chat_future.sql` sketch (do not run
+  the sketch). See docs/LIVE_CHAT.md.
 
 ## After the 14 phases
 
-Multiplayer campus (real-player chat/meetups), student politics & elections,
+Multiplayer campus meetups (live chat rooms shipped; DMs/meetups next), student politics & elections,
 advanced entrepreneurship, expanded off-campus town, post-graduation life.
 
 ## Database direction

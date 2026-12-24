@@ -470,3 +470,30 @@ p { line-height: 1.55; }
 @media (max-width: 560px) {
   .save-badge { top: calc(68px + env(safe-area-inset-top)); font-size: 0.68rem; }
 }
+
+/* ── Live chat (real players) ──────────────────────────────────────────── */
+.live-head { padding: 12px 20px 8px; border-bottom: 1px solid #edf2e4; display: grid; gap: 6px; }
+.live-rooms { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.live-rooms button {
+  border: 2px solid #d8e2cf; background: #fff; border-radius: 999px;
+  padding: 7px 13px; font-weight: 800; color: var(--ink);
+}
+.live-rooms button.on { background: var(--green); color: #fff; border-color: var(--green); }
+.live-blocks-btn { margin-left: auto; }
+.live-block-list { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.live-block-row { display: inline-flex; gap: 6px; align-items: center; font-weight: 700; }
+.live-notice { margin: 0; color: var(--green-2); font-weight: 700; font-size: 0.88rem; }
+.live-locked { justify-items: center; text-align: center; align-content: center; gap: 10px; padding: 28px 24px; }
+.live-locked-icon { font-size: 2.6rem; margin: 0; }
+.live-locked h3 { margin: 0; color: var(--green); }
+.live-actions { display: inline-flex; gap: 4px; }
+.live-actions button {
+  border: 0; background: transparent; cursor: pointer; padding: 0 2px;
+  font-size: 0.78rem; opacity: 0.55;
+}
+.live-actions button:hover { opacity: 1; }
+.bubble.me .live-actions button { filter: grayscale(1) brightness(2); }
+.live-report { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; font-size: 0.78rem; font-weight: 700; }
+.live-link-warn { color: #9c5b1b; font-weight: 700; }
+.live-composer { align-items: center; }
+.live-count { color: var(--muted); font-size: 0.72rem; white-space: nowrap; }

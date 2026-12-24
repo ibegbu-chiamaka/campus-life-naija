@@ -16,7 +16,8 @@ export type TrackEventType =
   | 'session_started'
   | 'character_created'
   | 'cloud_save_loaded'
-  | 'signed_in';
+  | 'signed_in'
+  | 'chat_message_sent';
 
 export function trackEvent(
   eventType: TrackEventType,

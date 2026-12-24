@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CharacterPreview from './components/CharacterPreview';
 import PhonePanel from './components/PhonePanel';
+import { LiveChatWatcher } from './components/LiveChat';
 import MissionsPanel, { ALL_MISSIONS, dailyProgress, missionProgress, weeklyProgress, type EventOccurrence } from './components/MissionsPanel';
 import ShopPanel from './components/ShopPanel';
 import {
@@ -161,6 +162,9 @@ export default function App() {
   const [cloudMsg, setCloudMsg] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudUser, setCloudUser] = useState<string | null>(null);
+  const [cloudUserId, setCloudUserId] = useState<string | null>(null);
+  const [liveUnread, setLiveUnread] = useState(0);
+  const [liveChatActive, setLiveChatActive] = useState(false);
   const [interiorId, setInteriorId] = useState<string | null>(null);
   const [fading, setFading] = useState(false);
   const [quiz, setQuiz] = useState<{ kind: 'impromptu' | 'revision' | 'tutoring'; questions: QuizQuestion[] } | null>(null);
@@ -279,6 +283,7 @@ export default function App() {
     if (!supabase) return;
     cloudUserIdRef.current = user.id;
     setCloudUser(user.email ?? null);
+    setCloudUserId(user.id);
     if (event === 'SIGNED_IN') trackEvent('signed_in', {}, user.id);
     trackSessionStarted(true, user.id);
     if (!profileTouchedRef.current.has(user.id)) {
@@ -675,6 +680,7 @@ export default function App() {
       if (!user) {
         cloudUserIdRef.current = null;
         setCloudUser(null);
+        setCloudUserId(null);
         setCloudStatus('idle');
         if (event === 'INITIAL_SESSION') {
           trackSessionStarted(false, null);
@@ -685,6 +691,7 @@ export default function App() {
       if (event === 'TOKEN_REFRESHED') {
         cloudUserIdRef.current = user.id;
         setCloudUser(user.email ?? null);
+    setCloudUserId(user.id);
         return;
       }
       void resolveSignedIn(user, event);
@@ -1011,6 +1018,7 @@ export default function App() {
     cloudUserIdRef.current = null;
     lastResolvedUserRef.current = null;
     setCloudUser(null);
+    setCloudUserId(null);
     setCloudStatus('idle');
     setCloudMsg('Signed out. You are now playing as a guest in this tab — your cloud save is safe on your account.');
     toast('👤 Signed out — guest session. Refreshing now would start afresh; sign in to resume your cloud story.');
@@ -1639,10 +1647,10 @@ export default function App() {
   const building = BUILDINGS.find((b) => b.id === buildingId);
   const npc = NPCS.find((n) => n.id === npcId);
   const mission = save ? ALL_MISSIONS[save.missionIndex] : undefined;
-  const unreadTotal = save
+  const unreadTotal = (save
     ? Object.values(save.unread ?? {}).reduce((a, b) => a + b, 0)
       + save.notifications.filter((n) => !n.read).length
-    : 0;
+    : 0) + liveUnread;
 
   // ── Menu / intro / creator ────────────────────────────────────────────────
   if (screen !== 'game') {
@@ -2232,12 +2240,20 @@ export default function App() {
         </section>
       )}
 
+      {cloudUserId && (
+        <LiveChatWatcher userId={cloudUserId} department={save.character.department}
+          active={liveChatActive} onUnread={setLiveUnread} />
+      )}
+
       {panel === 'phone' && (
         <PhonePanel save={save} typing={typing}
           onClose={() => { setPanel(null); openThreadRef.current = null; }}
           onSendChat={sendChat} onSendGroup={sendGroup}
           onMarkRead={markRead} onMarkAlertsRead={markAlertsRead}
-          onThreadChange={(t) => { openThreadRef.current = t; }} />
+          onThreadChange={(t) => { openThreadRef.current = t; }}
+          userId={cloudUserId} liveUnread={liveUnread}
+          onSignIn={() => setPanel('profile')}
+          onLiveActiveChange={setLiveChatActive} />
       )}
 
       {/* Impromptu test prompt */}

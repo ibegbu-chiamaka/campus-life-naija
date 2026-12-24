@@ -42,7 +42,11 @@ Phase 1 is a genuinely playable browser game: **Phaser 3 owns the game world**
   10 departments.
 - **Phone**: 1:1 chats with all 9 NPCs (they reply), a department class group
   chat with ambient messages and test alerts, and a notifications feed —
-  with unread badges. (Real-player chat comes with multiplayer.)
+  with unread badges.
+- **🌍 Live Chat** (signed-in students only): real-time chat with real
+  players in Campus General + your department room, online counts, unread
+  badges, report/block, profanity masking and slow-mode. Guests see a
+  locked sign-in prompt. Moderation guide: [docs/LIVE_CHAT.md](docs/LIVE_CHAT.md).
 - HUD with portrait, day/clock, wallet, six decaying needs (Hunger, Energy,
   Hygiene, Social, Fun, Comfort), mood, and a mission tracker.
 - **5 story chapters** (24 missions) with tracked objectives, progress bars,
@@ -58,7 +62,7 @@ Phase 1 is a genuinely playable browser game: **Phaser 3 owns the game world**
   Equip outfits in the Wardrobe — your character's look changes in-world.
   Furniture can be placed/removed in your room.
 - Panels: Profile (reputation, needs %), Academics, Wallet + Side Hustles,
-  Phone (chats/group/notifications), Bag/Shop/Wardrobe, Map,
+  Phone (campus chats/class group/live chat/notifications), Bag/Shop/Wardrobe, Map,
   Missions (story chapters / daily & weekly / events calendar).
 - Random campus events: allowance alerts, cracked phone screen, surprise
   tests, rain, free hostel rice, friends asking to borrow.
@@ -139,7 +143,12 @@ another app's project.
    in the SQL Editor to enable owner analytics (last-seen/session counts +
    anonymous usage events). The game works fine before you run it —
    tracking just stays silent.
-6. In-game: **Sign in / Load cloud save** on the menu (or **Profile →
+6. Also run
+   [`supabase/migrations/20261224230000_live_chat.sql`](supabase/migrations/20261224230000_live_chat.sql)
+   to enable 🌍 Live Chat (real-player rooms, signed-in only). Until then
+   players see "launching soon" and nothing breaks. Do **not** run the old
+   `20261224210000_chat_future.sql` sketch — it is superseded.
+7. In-game: **Sign in / Load cloud save** on the menu (or **Profile →
    Cloud save**) → enter your email → click the magic link. From then on
    your story autosaves to the cloud; a guest session in progress moves
    into your account on sign-in.
@@ -160,7 +169,8 @@ src/
   App.tsx                        Menus, creator, HUD, panels, game systems
   styles.css                     All UI styling (responsive, mobile-first HUD)
   components/CharacterPreview.tsx  Live SVG character preview
-  components/PhonePanel.tsx        Phone: chats, class group, notifications
+  components/PhonePanel.tsx        Phone: campus chats, class group, live chat, notifications
+  components/LiveChat.tsx          Real-player live chat (Supabase Realtime)
   components/QuizModal.tsx         Timed quiz + results
   game/
     data.ts                      Types, world layout, NPCs, missions, items, save migration

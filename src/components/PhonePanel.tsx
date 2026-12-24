@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { NPCS, type SaveState } from '../game/data';
+import LiveChat from './LiveChat';
 
-type Tab = 'chats' | 'group' | 'alerts';
+type Tab = 'chats' | 'group' | 'live' | 'alerts';
 
 const DEPT_CODE: Record<string, string> = {
   'Computer Science': 'CSC', 'Medicine & Surgery': 'MBBS', 'Law': 'LAW',
@@ -31,6 +32,10 @@ export default function PhonePanel(props: {
   onMarkRead: (thread: string) => void;
   onMarkAlertsRead: () => void;
   onThreadChange?: (thread: string | null) => void;
+  userId: string | null;
+  liveUnread: number;
+  onSignIn: () => void;
+  onLiveActiveChange: (active: boolean) => void;
 }) {
   const { save } = props;
   const [tab, setTab] = useState<Tab>('chats');
@@ -47,6 +52,10 @@ export default function PhonePanel(props: {
     : openThread ? save.chats[openThread] ?? [] : [];
 
   useEffect(() => { props.onThreadChange?.(openThread); }, [openThread]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    props.onLiveActiveChange(tab === 'live');
+    return () => props.onLiveActiveChange(false);
+  }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
@@ -75,11 +84,15 @@ export default function PhonePanel(props: {
         <div className="phone-tabs">
           <button className={tab === 'chats' ? 'on' : ''}
             onClick={() => { setTab('chats'); setOpenThread(null); }}>
-            Chats{unreadChats > 0 && <span className="badge">{unreadChats}</span>}
+            Campus Chats{unreadChats > 0 && <span className="badge">{unreadChats}</span>}
           </button>
           <button className={tab === 'group' ? 'on' : ''}
             onClick={() => { setTab('group'); open('group'); }}>
             Class Group{unreadGroup > 0 && <span className="badge">{unreadGroup}</span>}
+          </button>
+          <button className={tab === 'live' ? 'on' : ''}
+            onClick={() => { setTab('live'); setOpenThread(null); }}>
+            🌍 Live Chat{props.liveUnread > 0 && tab !== 'live' && <span className="badge">{props.liveUnread}</span>}
           </button>
           <button className={tab === 'alerts' ? 'on' : ''}
             onClick={() => { setTab('alerts'); setOpenThread(null); props.onMarkAlertsRead(); }}>
@@ -110,8 +123,8 @@ export default function PhonePanel(props: {
               </button>
             );
           })}
-          <p className="muted phone-note">Chatting builds friendships and your Social need.
-          Real-player messaging arrives with multiplayer — for now, your campus people are here.</p>
+          <p className="muted phone-note">These are your campus people (NPCs) — chatting
+          builds friendships and your Social need. For real students, open 🌍 Live Chat.</p>
         </div>
       )}
 
@@ -155,6 +168,10 @@ export default function PhonePanel(props: {
             <button className="btn primary" disabled={!draft.trim()} onClick={send}>Send</button>
           </div>
         </>
+      )}
+
+      {tab === 'live' && (
+        <LiveChat save={save} userId={props.userId} onSignIn={props.onSignIn} />
       )}
 
       {tab === 'alerts' && (

@@ -1,7 +1,8 @@
--- Campus Life Naija — FUTURE real-player chat tables (multiplayer phase).
--- ⚠️ NOT YET ACTIVATED: the game currently uses NPC/class group chat stored
--- in the save JSON. Do not run this until real-player messaging is built;
--- it is kept here so the schema direction is agreed in advance.
+-- Campus Life Naija — OLD SKETCH, SUPERSEDED. ⚠️ DO NOT RUN THIS FILE.
+-- Real-player live chat is implemented in
+-- 20261224230000_live_chat.sql — run THAT instead. This sketch is kept
+-- only as history; the live-chat migration adapts its tables if this
+-- was ever run by mistake.
 
 create table if not exists public.chat_rooms (
   id uuid primary key default gen_random_uuid(),
