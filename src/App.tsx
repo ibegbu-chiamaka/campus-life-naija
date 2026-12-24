@@ -891,7 +891,7 @@ export default function App() {
     if (!s) {
       toast(cloudUser
         ? 'No cloud save yet — start a New Game and it will save to your account.'
-        : 'No guest session to continue — sign in to load your cloud save, or start a New Game.');
+        : 'No session to resume — sign in to continue your saved story, or start a New Game.');
       return;
     }
     setInteriorId(s.interior?.buildingId ?? null);
@@ -899,15 +899,8 @@ export default function App() {
   };
 
   // ── Legacy device save choices (menu notice) ──────────────────────────────
-  const continueLegacyAsGuest = () => {
-    const legacy = legacyRef.current;
-    if (!legacy) return;
-    clearLegacy();
-    adoptSave(legacy);
-    setScreen('game');
-    setTimeout(() => toast('👤 Continuing as guest — this story now lives in this tab only. Sign in from your Profile to keep it ☁️'), 600);
-  };
-
+  // No "continue as guest": a story from a previous play can only be
+  // continued by signing in (claiming it into the cloud) — or discarded.
   const claimLegacyToCloud = () => {
     try { localStorage.setItem(CLAIM_KEY, '1'); } catch { /* storage unavailable */ }
     setCloudMsg('Sign in and we will move this save into your cloud account.');
@@ -1678,32 +1671,37 @@ export default function App() {
                 <div className="legacy-notice" role="alert">
                   <strong>💾 Saved story found on this device</strong>
                   <p>
-                    {legacySave.character.nickname} · Day {legacySave.day}. Guest progress is no
-                    longer saved on this device — refreshing or closing the tab starts afresh.
-                    Only signed-in cloud saves persist. What should happen to this save?
+                    {legacySave.character.nickname} · Day {legacySave.day}. You've had your first
+                    taste of campus life — to continue this story, sign in and it moves to your
+                    cloud account. Guest play always starts afresh.
                   </p>
                   <div className="row gap wrap">
-                    <button className="btn" onClick={continueLegacyAsGuest}>
-                      ▶ Continue as guest (this tab only)
-                    </button>
                     {supabaseConfigured && !cloudUser && (
                       <button className="btn primary" onClick={claimLegacyToCloud}>
-                        ☁️ Sign in to save it to cloud
+                        ☁️ Sign in to save &amp; continue
                       </button>
                     )}
-                    <button className="btn ghost" onClick={discardLegacy}>Discard</button>
+                    <button className="btn ghost" onClick={discardLegacy}>🗑 Discard it</button>
                   </div>
                 </div>
               )}
               <div className="menu-actions">
                 <button className="btn primary big" onClick={() => {
+                  if (legacySave && !cloudUser) {
+                    if (!window.confirm(
+                      'Start afresh as guest? The saved story on this device will be discarded. '
+                      + 'To continue that story instead, sign in above.')) return;
+                    clearLegacy();
+                  }
                   if (hasSave && !window.confirm(cloudUser
                     ? 'Start a new game? Your cloud save will be replaced when you finish creating your character.'
                     : 'Start a new game? Your current guest session will be replaced when you finish creating your character.')) return;
                   setIntroStep(0); setScreen('intro');
                 }}>🎓 New Game</button>
                 <button className="btn big" disabled={!hasSave} onClick={continueGame}>
-                  ▶ Continue{hasSave ? '' : ' (no save yet)'}
+                  {hasSave
+                    ? (cloudUser ? '▶ Continue' : '▶ Resume session')
+                    : '▶ Continue (no save yet)'}
                 </button>
                 {supabaseConfigured && (
                   <button className="btn big" onClick={() => { setCloudMsg(''); setShowCloud(true); }}>

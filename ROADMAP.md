@@ -100,13 +100,15 @@ duplicated.
 
 - **Guests are session-only** (like LLM platforms): progress lives in memory
   for one tab session; refresh or closing the tab starts afresh. Continue
-  only resumes an in-session guest game or a signed-in cloud save.
+  only resumes the current tab's in-progress session ("Resume session")
+  or a signed-in cloud save — never a previous guest play.
 - **Signed-in players** (magic link) get cloud autosave (throttled, plus
   flush on tab hide/close), auto-load on sign-in, and a "☁️ Saved to cloud"
   indicator. A guest session in progress uploads on sign-in (confirming
   before replacing an existing cloud save).
-- **Legacy device saves** are never silently deleted: continue as guest
-  session, claim into a cloud account, or discard. If a cloud save already
+- **Legacy device saves** are never silently deleted, but there is no
+  continue-as-guest: sign in to claim the story into a cloud account and
+  continue it, or discard it and start afresh as guest. If a cloud save already
   exists, cloud wins with a notice (unless the player explicitly claimed).
 - **User tracking for the owner**: `profiles.last_seen_at` /
   `session_count` plus an insert-only `analytics_events` table

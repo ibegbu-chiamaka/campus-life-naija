@@ -65,9 +65,9 @@ Phase 1 is a genuinely playable browser game: **Phaser 3 owns the game world**
 - **Guest vs cloud saving** — like most LLM platforms: guests play in one
   tab session, and refreshing or closing the tab starts afresh. Sign in
   (magic link) and your story autosaves to the cloud, following you across
-  devices. Old device saves from before this change can be continued as a
-  guest session, claimed into a cloud account, or discarded — never
-  silently deleted. Only settings (music/sound) persist on the device.
+  devices. A saved story from a previous play can only be continued by
+  signing in (claiming it into a cloud account) or discarded — there is
+  no continue-as-guest; guest play always starts afresh. Only settings (music/sound) persist on the device.
 
 ## Controls
 
