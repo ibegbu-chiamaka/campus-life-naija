@@ -20,21 +20,24 @@ const fromIso = (sx: number, sy: number) => {
   return { gx: (a + b) / 2, gy: (b - a) / 2 };
 };
 
-export interface NearbyTarget { kind: 'building' | 'npc'; id: string; name: string }
+export interface NearbyTarget { kind: 'building' | 'npc' | 'object' | 'exit'; id: string; name: string }
 export interface SceneBridge {
   onNearby: (t: NearbyTarget | null) => void;
   onNpcClick: (id: string) => void;
   onMove: (gx: number, gy: number) => void;
   onInteractKey: () => void;
+  onObjectClick?: (buildingId: string) => void;
+  onExitInterior?: () => void;
+  onInteriorMove?: (buildingId: string, gx: number, gy: number) => void;
 }
 
-interface Appearance {
+export interface Appearance {
   skin: string; hairStyle: string; hairColour: string;
   top: string; bottom: string; shoes: string; female?: boolean;
 }
 
-const hex = (c: string) => parseInt(c.replace('#', ''), 16);
-const shade = (color: number, f: number) => {
+export const hex = (c: string) => parseInt(c.replace('#', ''), 16);
+export const shade = (color: number, f: number) => {
   const r = Math.min(255, Math.max(0, Math.round(((color >> 16) & 255) * f)));
   const g = Math.min(255, Math.max(0, Math.round(((color >> 8) & 255) * f)));
   const b = Math.min(255, Math.max(0, Math.round((color & 255) * f)));
@@ -44,13 +47,14 @@ const shade = (color: number, f: number) => {
 // ── A* over the tile grid ────────────────────────────────────────────────────
 export function findPath(
   sx: number, sy: number, tx: number, ty: number,
+  blocked: (gx: number, gy: number) => boolean = isBlocked,
 ): { gx: number; gy: number }[] {
   const start = { gx: Math.round(sx), gy: Math.round(sy) };
   let goal = { gx: Math.round(tx), gy: Math.round(ty) };
-  if (isBlocked(goal.gx, goal.gy)) {
+  if (blocked(goal.gx, goal.gy)) {
     outer: for (let r = 1; r <= 4; r++) {
       for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) {
-        if (!isBlocked(goal.gx + dx, goal.gy + dy)) {
+        if (!blocked(goal.gx + dx, goal.gy + dy)) {
           goal = { gx: goal.gx + dx, gy: goal.gy + dy };
           break outer;
         }
@@ -77,7 +81,7 @@ export function findPath(
     }
     for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
       const nx = cur.gx + dx, ny = cur.gy + dy;
-      if (isBlocked(nx, ny) || came.has(key(nx, ny))) continue;
+      if (blocked(nx, ny) || came.has(key(nx, ny))) continue;
       const g = cur.g + 1;
       const ex = open.get(key(nx, ny));
       if (!ex || g < ex.g) open.set(key(nx, ny), { gx: nx, gy: ny, g, f: g + h(nx, ny), parent: bestKey });
@@ -87,7 +91,7 @@ export function findPath(
 }
 
 // ── Person drawing (shared by player + NPCs) ─────────────────────────────────
-function drawPerson(scene: Phaser.Scene, a: Appearance, name: string, isPlayer = false) {
+export function drawPerson(scene: Phaser.Scene, a: Appearance, name: string, isPlayer = false) {
   const body = scene.add.container(0, 0);
   const g = scene.add.graphics();
   const skin = hex(a.skin), hair = hex(a.hairColour), top = hex(a.top),

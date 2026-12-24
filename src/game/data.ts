@@ -1,5 +1,6 @@
 // ── Campus Life Naija — shared game data & types ─────────────────────────────
 // Phaser owns the world; React owns menus/HUD. Both read from this module.
+import { seedChats, seedGroupChat } from './chatData';
 
 export type NeedKey = 'hunger' | 'energy' | 'hygiene' | 'social' | 'fun' | 'comfort';
 export type Needs = Record<NeedKey, number>;
@@ -28,6 +29,33 @@ export interface Transaction {
   time: string;
 }
 
+export interface ChatMessage {
+  id: string;
+  from: string; // 'me' | npc id | 'classrep' | 'system'
+  text: string;
+  day: number;
+  time: string;
+}
+
+export interface GameNotification {
+  id: string;
+  icon: string;
+  title: string;
+  body: string;
+  day: number;
+  time: string;
+  read: boolean;
+}
+
+export interface TestRecord {
+  day: number;
+  course: string;
+  score: number;
+  total: number;
+  grade: string;
+  kind: 'impromptu' | 'revision';
+}
+
 export interface SaveState {
   version: 1;
   character: Character;
@@ -45,6 +73,15 @@ export interface SaveState {
   courseProgress: Record<string, number>;
   flags: Record<string, boolean>;
   savedAt: string;
+  // ── Added in interiors/quiz/phone phase; migrateSave fills defaults ──
+  interior: { buildingId: string; gx: number; gy: number } | null;
+  chats: Record<string, ChatMessage[]>;
+  groupChat: ChatMessage[];
+  unread: Record<string, number>; // npc id | 'group' → count
+  notifications: GameNotification[];
+  testHistory: TestRecord[];
+  seenQuestions: string[];
+  lastTestDay: number;
 }
 
 export const SAVE_KEY = 'campus-life-naija-save-v1';
@@ -202,6 +239,29 @@ export const NEED_LABELS: Record<NeedKey, string> = {
   social: 'Social', fun: 'Fun', comfort: 'Comfort',
 };
 
+const seedUid = () => Math.random().toString(36).slice(2, 9);
+
+export function seededSocial(character: Character) {
+  const nick = character.nickname || character.firstName;
+  const stamp = (m: { from: string; text: string }): ChatMessage => ({
+    id: seedUid(), from: m.from, text: m.text, day: 1, time: '8:05 AM',
+  });
+  const chats: Record<string, ChatMessage[]> = {};
+  const unread: Record<string, number> = {};
+  for (const [id, msgs] of Object.entries(seedChats(nick))) {
+    chats[id] = msgs.map(stamp);
+    if (msgs.length) unread[id] = msgs.length;
+  }
+  const groupChat = seedGroupChat(character.department, nick).map(stamp);
+  unread.group = groupChat.length;
+  const notifications: GameNotification[] = [{
+    id: seedUid(), icon: '🎓', title: 'Welcome to NSU!',
+    body: 'Your admission is confirmed. Register at the Admin Block, find your hostel, and check your class group chat.',
+    day: 1, time: '8:00 AM', read: false,
+  }];
+  return { chats, groupChat, unread, notifications };
+}
+
 export function newSave(character: Character): SaveState {
   const money = BACKGROUNDS[character.background].money;
   const courseProgress: Record<string, number> = {};
@@ -223,7 +283,41 @@ export function newSave(character: Character): SaveState {
     courseProgress,
     flags: {},
     savedAt: new Date().toISOString(),
+    interior: null,
+    ...seededSocial(character),
+    testHistory: [],
+    seenQuestions: [],
+    lastTestDay: 0,
   };
+}
+
+/** Fill defaults for saves made before a field existed (local + cloud). */
+export function migrateSave(raw: unknown): SaveState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Partial<SaveState>;
+  if (s.version !== 1 || !s.character) return null;
+  const base = newSave(s.character);
+  const merged: SaveState = {
+    ...base,
+    ...s,
+    character: { ...base.character, ...s.character },
+    needs: { ...base.needs, ...(s.needs ?? {}) },
+    pos: s.pos ?? base.pos,
+    relationships: { ...base.relationships, ...(s.relationships ?? {}) },
+    inventory: s.inventory ?? base.inventory,
+    transactions: s.transactions ?? base.transactions,
+    courseProgress: { ...base.courseProgress, ...(s.courseProgress ?? {}) },
+    flags: s.flags ?? {},
+    interior: s.interior ?? null,
+    chats: s.chats ?? base.chats,
+    groupChat: s.groupChat ?? base.groupChat,
+    unread: s.unread ?? base.unread,
+    notifications: s.notifications ?? base.notifications,
+    testHistory: s.testHistory ?? [],
+    seenQuestions: s.seenQuestions ?? [],
+    lastTestDay: s.lastTestDay ?? 0,
+  };
+  return merged;
 }
 
 export const moodOf = (needs: Needs) => {

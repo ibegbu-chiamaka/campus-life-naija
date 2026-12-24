@@ -12,7 +12,7 @@ Phase 1 is a genuinely playable browser game: **Phaser 3 owns the game world**
 (menus, character creator, HUD, phone-style panels), and saving works out of
 the box as guest. Supabase cloud save is optional.
 
-## What's playable now (Phase 1)
+## What's playable now
 
 - Title screen, admission intro, and a full character creator — name, nickname,
   gender presentation, skin tone, hairstyle/colour, outfit colours, department,
@@ -26,15 +26,29 @@ the box as guest. Supabase cloud save is optional.
 - 9 named NPC students wandering campus (Blessing your roommate, Tunde, Amara,
   Chidi, Fatima, Seun, Ngozi, Ibrahim, Temi) with dialogue choices that move
   relationship scores, needs and money.
+- **Building interiors**: walk through the door of any of the 9 buildings into
+  an isometric interior — lecture hall (board, desks, lecturer), library
+  shelves and reading tables, hostel beds and your roommate, cafeteria counter,
+  shops with a cyber corner, indoor sports court, admin/security desks,
+  student-centre couches. Move inside, use furniture/NPCs, exit back to campus.
 - Building interactions with real consequences: register at Admin, attend
   lectures, study at the Library, buy jollof at the Cafeteria, shop for data
   and snacks, play football, hang out at the Student Centre, sleep at the
   Hostel (day advances, allowance may land), take a keke from the Main Gate.
+- **Impromptu tests**: announced in your class group chat and after lectures —
+  take it or dodge it. 5 timed questions from *your* department (+ GST), with
+  explanations, grades, GPA effects and test history. Voluntary revision
+  quizzes at the Lecture Hall and Library. 115-question bank across all
+  10 departments.
+- **Phone**: 1:1 chats with all 9 NPCs (they reply), a department class group
+  chat with ambient messages and test alerts, and a notifications feed —
+  with unread badges. (Real-player chat comes with multiplayer.)
 - HUD with portrait, day/clock, wallet, six decaying needs (Hunger, Energy,
   Hygiene, Social, Fun, Comfort), mood, and a mission tracker.
 - An 8-mission first-semester story chain with rewards, then free play.
-- Phone-style panels: Profile, Academics (courses, GPA, credit units), Wallet
-  (transaction log), Friends, Bag/inventory, Map (walk-to or go-to), Missions.
+- Panels: Profile, Academics (courses, GPA, credit units, test history),
+  Wallet (transaction log), Phone (chats/group/notifications), Bag/inventory,
+  Map (walk-to or go-to), Missions.
 - Random campus events: allowance alerts, cracked phone screen, surprise
   tests, rain, free hostel rice, friends asking to borrow.
 - **Autosave to localStorage** — refresh and Continue exactly where you left
@@ -104,9 +118,14 @@ src/
   App.tsx                        Menus, creator, HUD, panels, game systems
   styles.css                     All UI styling (responsive, mobile-first HUD)
   components/CharacterPreview.tsx  Live SVG character preview
+  components/PhonePanel.tsx        Phone: chats, class group, notifications
+  components/QuizModal.tsx         Timed quiz + results
   game/
-    data.ts                      Types, world layout, NPCs, missions, items
-    CampusScene.ts               Phaser isometric world (rendering, A*, NPC AI)
+    data.ts                      Types, world layout, NPCs, missions, items, save migration
+    CampusScene.ts               Phaser isometric campus (rendering, A*, NPC AI)
+    InteriorScene.ts             Phaser building interiors
+    questions.ts                 Quiz banks per department + GST
+    chatData.ts                  NPC chat seeds/replies, group chat content
     createGame.ts                Phaser boot + React bridge
   lib/supabase.ts                Optional Supabase client (null in guest mode)
 supabase/migrations/             Database schema for a fresh Supabase project
@@ -117,13 +136,10 @@ rendering so future multiplayer or new systems don't require a rebuild.
 
 ## Roadmap
 
-- **Phase 2:** building interiors, lecture timetable & exam weeks, GPA results
-  per semester, level progression (200–400 Level) toward graduation.
-- **Phase 3:** deeper relationships & storylines, associations, side hustles
-  and student businesses, roommate events, accommodation choices.
-- **Phase 4:** richer art assets (sprite characters/buildings), sound & music,
-  achievements, cloud profiles syncing characters/stats tables, and exploring
-  multiplayer campus hangouts.
+See [ROADMAP.md](ROADMAP.md) for Emily's full 14-phase master roadmap with
+per-phase status. Next up: lecture timetable & assignments, side hustles,
+hostel allocation/customisation, story chapters, then semester progression
+toward graduation.
 
 ## Notes
 

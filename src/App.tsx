@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CharacterPreview from './components/CharacterPreview';
+import PhonePanel from './components/PhonePanel';
+import QuizModal, { type QuizResult } from './components/QuizModal';
+import { pickQuestions, type QuizQuestion } from './game/questions';
+import { GROUP_AMBIENT, groupReply, npcReply as npcChatReply } from './game/chatData';
 import { createGame, type GameHandle } from './game/createGame';
 import type { NearbyTarget } from './game/CampusScene';
 import {
   BACKGROUNDS, BOTTOM_COLOURS, BUILDINGS, COURSES, CREDIT_UNITS, DEPARTMENTS,
   GENDERS, HAIR_COLOURS, HAIR_STYLES, ITEMS, MISSIONS, NEED_LABELS, NPCS,
   PERSONALITIES, SAVE_KEY, SETTINGS_KEY, SHOE_COLOURS, SKIN_TONES, TOP_COLOURS,
-  fmtTime, gpaOf, moodOf, naira, newSave,
-  type Character, type NeedKey, type SaveState,
+  fmtTime, gpaOf, migrateSave, moodOf, naira, newSave,
+  type Character, type ChatMessage, type NeedKey, type SaveState,
 } from './game/data';
 import { supabase, supabaseConfigured } from './lib/supabase';
 import { startMusic, stopMusic } from './lib/music';
 
 type Screen = 'menu' | 'intro' | 'create' | 'game';
-type Panel = 'profile' | 'academics' | 'wallet' | 'friends' | 'inventory' | 'map' | 'missions' | null;
+type Panel = 'profile' | 'academics' | 'wallet' | 'phone' | 'inventory' | 'map' | 'missions' | null;
 
 interface Effect {
   money?: number;
@@ -27,18 +31,28 @@ interface Effect {
   sleep?: boolean;
   label: string; // transaction / log label
 }
-interface Choice { label: string; desc: string; effect: Effect; result: string }
+interface Choice { label: string; desc: string; effect: Effect; result: string; action?: 'lecture' | 'quiz-revision' }
 interface GameEvent { title: string; body: string; choices: Choice[] }
 
 const clamp = (v: number) => Math.max(0, Math.min(100, v));
 const uid = () => Math.random().toString(36).slice(2, 9);
 
+function pushNotification(s: SaveState, icon: string, title: string, body: string) {
+  s.notifications = [...(s.notifications ?? []), {
+    id: uid(), icon, title, body, day: s.day, time: fmtTime(s.minutes), read: false,
+  }].slice(-60);
+}
+function pushGroup(s: SaveState, from: string, text: string) {
+  s.groupChat = [...(s.groupChat ?? []), {
+    id: uid(), from, text, day: s.day, time: fmtTime(s.minutes),
+  }].slice(-120);
+}
+
 function loadStoredSave(): SaveState | null {
   try {
     const raw = localStorage.getItem(SAVE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as SaveState;
-    return parsed.version === 1 && parsed.character ? parsed : null;
+    return migrateSave(JSON.parse(raw));
   } catch { return null; }
 }
 
@@ -79,6 +93,11 @@ export default function App() {
   const [cloudMsg, setCloudMsg] = useState('');
   const [cloudBusy, setCloudBusy] = useState(false);
   const [cloudUser, setCloudUser] = useState<string | null>(null);
+  const [interiorId, setInteriorId] = useState<string | null>(null);
+  const [fading, setFading] = useState(false);
+  const [quiz, setQuiz] = useState<{ kind: 'impromptu' | 'revision'; questions: QuizQuestion[] } | null>(null);
+  const [testPrompt, setTestPrompt] = useState(false);
+  const [typing, setTyping] = useState<string | null>(null);
 
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const gameRef = useRef<GameHandle | null>(null);
@@ -87,7 +106,7 @@ export default function App() {
   const modalRef = useRef(false);
   saveRef.current = save;
   nearbyRef.current = nearby;
-  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud);
+  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt);
   modalRef.current = modalOpen;
 
   const toast = useCallback((text: string) => {
@@ -143,6 +162,7 @@ export default function App() {
           : s.character.background === 'average' ? 10000 : 5000;
         s.money += amt;
         s.transactions.unshift({ id: uid(), label: 'Allowance from home', amount: amt, day: s.day, time: fmtTime(s.minutes) });
+        pushNotification(s, '💸', 'Allowance alert', `Allowance from home: +${naira(amt)} landed in your wallet.`);
         setTimeout(() => toast(`📱 Alert! Allowance from home: +${naira(amt)}`), 600);
       }
     }
@@ -177,6 +197,7 @@ export default function App() {
       const m = MISSIONS[s.missionIndex];
       s.money += m.reward;
       s.transactions.unshift({ id: uid(), label: `Mission reward: ${m.title}`, amount: m.reward, day: s.day, time: fmtTime(s.minutes) });
+      pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)} added to your wallet.`);
       s.missionIndex += 1;
       const next = MISSIONS[s.missionIndex];
       setTimeout(() => toast(`🎓 Mission complete: ${m.title} (+${naira(m.reward)})${next ? ` Next: ${next.title}` : ' — Free play unlocked!'}`), 350);
@@ -237,36 +258,79 @@ export default function App() {
     }
   }, [applyEffect]);
 
+  const enterBuilding = useCallback((id: string) => {
+    const cur = saveRef.current;
+    if (!cur || fading) return;
+    setFading(true);
+    setTimeout(() => {
+      gameRef.current?.enterInterior(id);
+      setInteriorId(id);
+      setNearby(null);
+      const s: SaveState = JSON.parse(JSON.stringify(saveRef.current ?? cur));
+      s.interior = { buildingId: id, gx: 8, gy: 11.2 };
+      if (id === 'hostel') s.flags.visitedHostel = true;
+      setSave(s);
+      setFading(false);
+      const b = BUILDINGS.find((x) => x.id === id);
+      toast(`🚪 You entered ${b?.name ?? 'the building'}. Walk around — press E at the ${'highlighted spots'} or head to the exit door.`);
+    }, 380);
+  }, [fading, toast]);
+
+  const exitBuilding = useCallback(() => {
+    const cur = saveRef.current;
+    if (!cur || fading) return;
+    const b = BUILDINGS.find((x) => x.id === (interiorId ?? cur.interior?.buildingId));
+    setFading(true);
+    setTimeout(() => {
+      gameRef.current?.exitInterior(b?.door ?? cur.pos);
+      setInteriorId(null);
+      setNearby(null);
+      setBuildingId(null);
+      const s: SaveState = JSON.parse(JSON.stringify(saveRef.current ?? cur));
+      s.interior = null;
+      if (b) s.pos = { ...b.door };
+      setSave(s);
+      setFading(false);
+    }, 380);
+  }, [fading, interiorId]);
+
   const interact = useCallback(() => {
     const t = nearbyRef.current;
     if (!t || modalRef.current) return;
     if (t.kind === 'npc') openNpc(t.id);
-    else {
-      setBuildingId(t.id);
-      if (t.id === 'hostel')
-        setTimeout(() => applyEffect({ label: 'Found hostel', flags: { visitedHostel: true } }), 50);
-    }
-  }, [openNpc, applyEffect]);
+    else if (t.kind === 'exit') exitBuilding();
+    else if (t.kind === 'object') setBuildingId(t.id);
+    else enterBuilding(t.id);
+  }, [openNpc, enterBuilding, exitBuilding]);
 
   useEffect(() => {
     if (screen !== 'game' || !save || !canvasHostRef.current || gameRef.current) return;
+    if (save.interior) setInteriorId(save.interior.buildingId);
     gameRef.current = createGame(canvasHostRef.current, save.character, save.pos, {
       onNearby: (t) => setNearby(t),
       onNpcClick: (id) => openNpc(id),
       onInteractKey: () => interact(),
+      onObjectClick: (buildingId) => { if (!modalRef.current) setBuildingId(buildingId); },
+      onExitInterior: () => exitBuilding(),
+      onInteriorMove: (buildingId, gx, gy) => {
+        const cur = saveRef.current;
+        if (!cur) return;
+        if (cur.interior && Math.abs(cur.interior.gx - gx) < 0.05 && Math.abs(cur.interior.gy - gy) < 0.05) return;
+        setSave({ ...cur, interior: { buildingId, gx, gy } });
+      },
       onMove: (gx, gy) => {
         const cur = saveRef.current;
         if (!cur) return;
         if (Math.abs(cur.pos.gx - gx) < 0.05 && Math.abs(cur.pos.gy - gy) < 0.05) return;
         setSave({ ...cur, pos: { gx, gy } });
       },
-    });
+    }, save.interior);
     return () => { gameRef.current?.destroy(); gameRef.current = null; };
     // Mount once per game session; character/pos changes are handled in-world.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen]);
 
-  useEffect(() => { gameRef.current?.scene.setPaused(modalOpen); }, [modalOpen]);
+  useEffect(() => { gameRef.current?.setPaused(modalOpen); }, [modalOpen]);
 
   // ── Clock, needs decay, random events ─────────────────────────────────────
   useEffect(() => {
@@ -283,13 +347,36 @@ export default function App() {
       s.needs.fun = clamp(s.needs.fun - 0.08);
       s.needs.comfort = clamp(s.needs.comfort - 0.05);
       if (s.minutes >= 1440) { s.minutes -= 1440; s.day += 1; }
+      for (const k of Object.keys(s.needs) as NeedKey[]) {
+        const flag = `lowneed_${k}_${s.day}`;
+        if (s.needs[k] < 25 && !s.flags[flag]) {
+          s.flags[flag] = true;
+          pushNotification(s, '⚠️', `${k[0].toUpperCase() + k.slice(1)} is low`,
+            `Your ${k} is at ${Math.round(s.needs[k])}/100. Take care of yourself, abeg.`);
+        }
+      }
       setSave(s);
     }, 1000);
     const events = setInterval(() => {
       if (modalRef.current || !saveRef.current || Math.random() > 0.4) return;
-      setEvent(pickEvent(saveRef.current));
+      const ev = pickEvent(saveRef.current);
+      if (ev.title.includes('Surprise test')) announceImpromptu();
+      else {
+        setEvent(ev);
+        const s: SaveState = JSON.parse(JSON.stringify(saveRef.current));
+        pushNotification(s, '📌', ev.title.replace(/^\S+\s/, ''), ev.body);
+        setSave(s);
+      }
     }, 75000);
-    return () => { clearInterval(tick); clearInterval(events); };
+    const ambient = setInterval(() => {
+      if (!saveRef.current || Math.random() > 0.55) return;
+      const s: SaveState = JSON.parse(JSON.stringify(saveRef.current));
+      const msg = GROUP_AMBIENT[Math.floor(Math.random() * GROUP_AMBIENT.length)];
+      pushGroup(s, msg.from, msg.text);
+      s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
+      setSave(s);
+    }, 100000);
+    return () => { clearInterval(tick); clearInterval(events); clearInterval(ambient); };
   }, [screen]);
 
   // ── Screen actions ────────────────────────────────────────────────────────
@@ -298,6 +385,7 @@ export default function App() {
     const s = newSave(character);
     localStorage.setItem(SAVE_KEY, JSON.stringify(s));
     setSave(s);
+    setInteriorId(null);
     setPanel(null); setBuildingId(null); setNpcId(null); setEvent(null);
     setScreen('game');
     setTimeout(() => toast(`Welcome to Naija State University, ${character.nickname}! Head to the Admin Block to register.`), 800);
@@ -307,6 +395,7 @@ export default function App() {
     const s = loadStoredSave();
     if (!s) { toast('No saved game found on this device.'); setHasSave(false); return; }
     setSave(s);
+    setInteriorId(s.interior?.buildingId ?? null);
     setScreen('game');
   };
 
@@ -362,8 +451,8 @@ export default function App() {
       .select('save_data').eq('user_id', data.user.id).maybeSingle();
     setCloudBusy(false);
     if (error) { setCloudMsg(`Could not load cloud save: ${error.message}`); return; }
-    const cloudSave = row?.save_data as SaveState | undefined;
-    if (!cloudSave || cloudSave.version !== 1 || !cloudSave.character) {
+    const cloudSave = migrateSave(row?.save_data) ?? undefined;
+    if (!cloudSave) {
       setCloudMsg('No cloud save found for this account yet — start a New Game, then Save to cloud from your Profile.');
       return;
     }
@@ -392,9 +481,165 @@ export default function App() {
     setCloudMsg('Signed out. Your save on this device is untouched.');
   };
 
+  // ── Impromptu test / quiz ─────────────────────────────────────────────────
+  const announceImpromptu = useCallback(() => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const s: SaveState = JSON.parse(JSON.stringify(cur));
+    pushGroup(s, 'classrep', '🚨 IMPROMPTU TEST ALERT! Lecturer just announced a test. Everybody to the lecture hall NOW. No time to cram o!');
+    s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
+    pushNotification(s, '📝', 'Impromptu test!', 'Your lecturer announced a surprise test. Take it or dodge it — your choice, your consequence.');
+    setSave(s);
+    setTestPrompt(true);
+  }, []);
+
+  const startQuiz = (kind: 'impromptu' | 'revision') => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    setTestPrompt(false);
+    setBuildingId(null);
+    setPanel(null);
+    setQuiz({ kind, questions: pickQuestions(cur.character.department, cur.seenQuestions ?? [], 5) });
+  };
+
+  const dodgeTest = () => {
+    setTestPrompt(false);
+    const cur = saveRef.current;
+    if (!cur) return;
+    const s: SaveState = JSON.parse(JSON.stringify(cur));
+    s.academics = clamp(s.academics - 3);
+    s.needs.comfort = clamp(s.needs.comfort - 8);
+    s.needs.fun = clamp(s.needs.fun + 6);
+    s.lastTestDay = s.day;
+    pushGroup(s, 'tunde', 'Who else dodge that test? 😂 Make una no tell lecturer o.');
+    pushNotification(s, '🏃', 'You dodged the test', 'You escaped, but your preparation dipped and the lecturer noticed your empty seat.');
+    setSave(s);
+    toast('You dodged the test 🏃 Preparation -3. The lecturer noticed sha…');
+  };
+
+  const finishQuiz = (result: QuizResult) => {
+    const kind = quiz?.kind ?? 'revision';
+    setQuiz(null);
+    const cur = saveRef.current;
+    if (!cur) return;
+    const s: SaveState = JSON.parse(JSON.stringify(cur));
+    const pct = result.total ? result.score / result.total : 0;
+    const grade = pct >= 0.7 ? 'A' : pct >= 0.6 ? 'B' : pct >= 0.5 ? 'C' : pct >= 0.45 ? 'D' : pct >= 0.4 ? 'E' : 'F';
+    const course = result.answers[0]?.q.course ?? 'GST 101';
+    s.academics = clamp(s.academics + Math.round(pct * 14) - (pct < 0.4 ? 2 : 0));
+    const codes = Object.keys(s.courseProgress);
+    const code = codes.find((cd) => course.startsWith(cd.split(' ')[0])) ?? codes[0];
+    if (code) s.courseProgress[code] = clamp(s.courseProgress[code] + Math.round(pct * 18));
+    if (kind === 'impromptu') s.attendance += 1;
+    s.needs.energy = clamp(s.needs.energy - 6);
+    s.needs.comfort = clamp(s.needs.comfort + (pct >= 0.5 ? 10 : -8));
+    s.needs.fun = clamp(s.needs.fun + (pct >= 0.7 ? 8 : 0));
+    s.lastTestDay = s.day;
+    s.testHistory = [...(s.testHistory ?? []), {
+      day: s.day, course, score: result.score, total: result.total, grade, kind,
+    }].slice(-20);
+    s.seenQuestions = [...new Set([...(s.seenQuestions ?? []),
+      ...result.answers.map((a) => a.q.id)])].slice(-200);
+    if (pct >= 0.8) {
+      s.money += 2000;
+      s.transactions.unshift({ id: uid(), label: 'Test excellence reward', amount: 2000, day: s.day, time: fmtTime(s.minutes) });
+    }
+    pushNotification(s, '📝', `${kind === 'impromptu' ? 'Impromptu test' : 'Revision quiz'} result`,
+      `You scored ${result.score}/${result.total} (Grade ${grade}) in ${course}.${pct >= 0.8 ? ' ₦2,000 excellence reward added!' : ''}`);
+    if (kind === 'impromptu')
+      pushGroup(s, 'amara', pct >= 0.5
+        ? 'That test no too hard sha. How una do? 👀'
+        : 'Omo that test humble me 😭 Library from tomorrow, no excuses.');
+    // mission check (test prep mission)
+    while (s.missionIndex < MISSIONS.length && missionMet(s, MISSIONS[s.missionIndex].id)) {
+      const m = MISSIONS[s.missionIndex];
+      s.money += m.reward;
+      s.transactions.unshift({ id: uid(), label: `Mission reward: ${m.title}`, amount: m.reward, day: s.day, time: fmtTime(s.minutes) });
+      pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)}.`);
+      s.missionIndex += 1;
+    }
+    setSave(s);
+    toast(`📝 ${result.score}/${result.total} — Grade ${grade}${pct >= 0.8 ? ' · +₦2,000 reward!' : ''}`);
+    beep();
+  };
+
+  const handleBuildingChoice = (choice: Choice) => {
+    if (choice.action === 'quiz-revision') { startQuiz('revision'); return; }
+    if (applyEffect(choice.effect, choice.result)) {
+      if (choice.effect.sleep) setBuildingId(null);
+      if (choice.action === 'lecture') {
+        const cur = saveRef.current;
+        if (cur && cur.lastTestDay !== cur.day && Math.random() < 0.45) {
+          setBuildingId(null);
+          setTimeout(() => announceImpromptu(), 900);
+        }
+      }
+    }
+  };
+
+  // ── Phone chat ────────────────────────────────────────────────────────────
+  const appendChat = (thread: string, msg: ChatMessage, countUnread: boolean) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const s: SaveState = JSON.parse(JSON.stringify(cur));
+    if (thread === 'group') {
+      s.groupChat = [...(s.groupChat ?? []), msg].slice(-120);
+    } else {
+      s.chats = { ...s.chats, [thread]: [...(s.chats[thread] ?? []), msg].slice(-80) };
+    }
+    if (countUnread) s.unread = { ...s.unread, [thread]: (s.unread[thread] ?? 0) + 1 };
+    setSave(s);
+  };
+
+  const sendChat = (npcId: string, text: string) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    appendChat(npcId, { id: uid(), from: 'me', text, day: cur.day, time: fmtTime(cur.minutes) }, false);
+    setTyping(npcId);
+    setTimeout(() => {
+      setTyping(null);
+      const now = saveRef.current;
+      if (!now) return;
+      const reply = npcChatReply(npcId, text, now.character.nickname || now.character.firstName);
+      appendChat(npcId, { id: uid(), from: npcId, text: reply, day: now.day, time: fmtTime(now.minutes) }, false);
+      applyEffect({ label: `Chat with ${npcId}`, relationship: { id: npcId, delta: 2 }, needs: { social: 4 } });
+    }, 1400 + Math.random() * 1400);
+  };
+
+  const sendGroup = (text: string) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    appendChat('group', { id: uid(), from: 'me', text, day: cur.day, time: fmtTime(cur.minutes) }, false);
+    setTyping('group');
+    setTimeout(() => {
+      setTyping(null);
+      const now = saveRef.current;
+      if (!now) return;
+      for (const r of groupReply(text))
+        appendChat('group', { id: uid(), from: r.from, text: r.text, day: now.day, time: fmtTime(now.minutes) }, false);
+      applyEffect({ label: 'Class group chat', needs: { social: 5, fun: 3 } });
+    }, 1500 + Math.random() * 1500);
+  };
+
+  const markRead = (thread: string) => {
+    const cur = saveRef.current;
+    if (!cur || !(cur.unread[thread] > 0)) return;
+    setSave({ ...cur, unread: { ...cur.unread, [thread]: 0 } });
+  };
+
+  const markAlertsRead = () => {
+    const cur = saveRef.current;
+    if (!cur || !cur.notifications.some((n) => !n.read)) return;
+    setSave({ ...cur, notifications: cur.notifications.map((n) => ({ ...n, read: true })) });
+  };
+
   const building = BUILDINGS.find((b) => b.id === buildingId);
   const npc = NPCS.find((n) => n.id === npcId);
   const mission = save ? MISSIONS[save.missionIndex] : undefined;
+  const unreadTotal = save
+    ? Object.values(save.unread ?? {}).reduce((a, b) => a + b, 0)
+      + save.notifications.filter((n) => !n.read).length
+    : 0;
 
   // ── Menu / intro / creator ────────────────────────────────────────────────
   if (screen !== 'game') {
@@ -570,20 +815,32 @@ export default function App() {
 
       {nearby && !modalOpen && (
         <button className="interact-prompt" onClick={interact}>
-          {nearby.kind === 'npc' ? `💬 Talk to ${nearby.name}` : `🚪 Enter ${nearby.name}`}
+          {nearby.kind === 'npc' ? `💬 Talk to ${nearby.name}`
+            : nearby.kind === 'exit' ? '🚪 Exit to campus'
+            : nearby.kind === 'object' ? `✋ Use ${nearby.name}`
+            : `🚪 Enter ${nearby.name}`}
           <kbd>E</kbd>
         </button>
       )}
 
+      {interiorId && !modalOpen && (
+        <button className="exit-building" onClick={exitBuilding}>
+          🚪 Exit {BUILDINGS.find((b) => b.id === interiorId)?.short ?? 'building'}
+        </button>
+      )}
+      {fading && <div className="fade-overlay" aria-hidden="true" />}
+
       <nav className="toolbar" aria-label="Game panels">
         {([
           ['profile', '🧑', 'Profile'], ['academics', '📚', 'Academics'],
-          ['wallet', '👛', 'Wallet'], ['friends', '🤝', 'Friends'],
+          ['wallet', '👛', 'Wallet'], ['phone', '📱', 'Phone'],
           ['inventory', '🎒', 'Bag'], ['map', '🗺️', 'Map'], ['missions', '🎯', 'Missions'],
         ] as [Panel, string, string][]).map(([p, icon, label]) => (
           <button key={label} className={panel === p ? 'on' : ''}
             onClick={() => setPanel(panel === p ? null : p)}>
-            <span>{icon}</span><small>{label}</small>
+            <span className="toolbar-icon">{icon}
+              {p === 'phone' && unreadTotal > 0 && <span className="badge toolbar-badge">{unreadTotal}</span>}
+            </span><small>{label}</small>
           </button>
         ))}
       </nav>
@@ -662,6 +919,16 @@ export default function App() {
                   <b>{Math.round(save.courseProgress[course.code] ?? 0)}%</b>
                 </div>
               ))}
+              <h3>Test history</h3>
+              {(save.testHistory ?? []).length === 0
+                ? <p className="muted">No tests yet. Attend lectures — impromptu tests can strike anytime — or take a revision quiz at the Lecture Hall / Library.</p>
+                : [...save.testHistory].reverse().map((t, i) => (
+                  <div className="course" key={i}>
+                    <div><strong>{t.course} · {t.kind === 'impromptu' ? 'Impromptu test' : 'Revision quiz'}</strong>
+                    <span>Day {t.day}</span></div>
+                    <b>{t.score}/{t.total} · Grade {t.grade}</b>
+                  </div>
+                ))}
               <p className="muted">Attend lectures and study at the library to raise your GPA. No carryover for you, IJN 🙏</p>
             </div>
           )}
@@ -680,25 +947,6 @@ export default function App() {
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-
-          {panel === 'friends' && (
-            <div className="panel-body">
-              <h2>🤝 Relationships</h2>
-              {NPCS.map((n) => (
-                <div className="friend" key={n.id}>
-                  <div><strong>{n.name}</strong><small>{n.role}</small></div>
-                  <div className="bar wide"><i style={{ width: `${save.relationships[n.id] ?? 10}%` }} /></div>
-                  <b>{Math.round(save.relationships[n.id] ?? 10)}</b>
-                  <button className="btn small" onClick={() => {
-                    setPanel(null);
-                    gameRef.current?.scene.goTo(n.home.gx, n.home.gy);
-                    toast(`Walking to where ${n.name} usually hangs out…`);
-                  }}>Find</button>
-                </div>
-              ))}
-              <p className="muted">Chat, joke and help people out to build real friendships.</p>
             </div>
           )}
 
@@ -734,12 +982,12 @@ export default function App() {
                   <div><strong>{b.name}</strong><small>{b.blurb}</small></div>
                   <button className="btn small primary" onClick={() => {
                     setPanel(null);
-                    gameRef.current?.scene.goTo(b.door.gx, b.door.gy);
+                    gameRef.current?.goTo(b.door.gx, b.door.gy);
                     toast(`Walking to ${b.name}…`);
                   }}>Walk there</button>
                   <button className="btn small ghost" onClick={() => {
                     setPanel(null);
-                    gameRef.current?.scene.teleport(b.door.gx, b.door.gy);
+                    gameRef.current?.teleport(b.door.gx, b.door.gy);
                     toast(`You arrived at ${b.name}.`);
                   }}>Go to</button>
                 </div>
@@ -763,6 +1011,44 @@ export default function App() {
         </section>
       )}
 
+      {panel === 'phone' && (
+        <PhonePanel save={save} typing={typing}
+          onClose={() => setPanel(null)}
+          onSendChat={sendChat} onSendGroup={sendGroup}
+          onMarkRead={markRead} onMarkAlertsRead={markAlertsRead} />
+      )}
+
+      {/* Impromptu test prompt */}
+      {testPrompt && (
+        <section className="panel event" role="alertdialog" aria-label="Impromptu test">
+          <div className="panel-body">
+            <p className="eyebrow">📢 Class group chat is buzzing</p>
+            <h2>📝 Impromptu test!</h2>
+            <p>The lecturer just walked in with test papers for <strong>{c.department}</strong>.
+            “This course is very simple,” he smiled. Five questions from your course of study,
+            25 seconds each. Your preparation is at <strong>{Math.round(save.academics)}%</strong>.</p>
+            <div className="choices">
+              <button className="choice" onClick={() => startQuiz('impromptu')}>
+                <strong>✍️ Take the test</strong>
+                <span>Face it. Good scores earn rewards and boost your GPA.</span>
+              </button>
+              <button className="choice" onClick={dodgeTest}>
+                <strong>🏃 Dodge it</strong>
+                <span>Slip out quietly. Fun now, but preparation dips and the lecturer may notice.</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {quiz && (
+        <QuizModal
+          title={quiz.kind === 'impromptu' ? '📝 Impromptu Test' : '📚 Revision Quiz'}
+          subtitle={`${c.department} · 100 Level`}
+          questions={quiz.questions}
+          onFinish={finishQuiz} />
+      )}
+
       {/* Building interaction */}
       {building && (
         <section className="panel" role="dialog" aria-label={building.name}>
@@ -772,10 +1058,7 @@ export default function App() {
             <p className="muted">{building.blurb}</p>
             <div className="choices">
               {buildingChoices(building.id, save).map((choice) => (
-                <button key={choice.label} className="choice" onClick={() => {
-                  if (applyEffect(choice.effect, choice.result) && choice.effect.sleep)
-                    setBuildingId(null);
-                }}>
+                <button key={choice.label} className="choice" onClick={() => handleBuildingChoice(choice)}>
                   <strong>{choice.label}</strong><span>{choice.desc}</span>
                 </button>
               ))}
@@ -842,7 +1125,8 @@ function buildingChoices(id: string, save: SaveState): Choice[] {
       { label: 'Ask about bursary & scholarships', desc: 'Free money is the best money.', effect: { label: 'Bursary enquiry', academics: 2, minutes: 30 }, result: 'The officer explains the process. Keep your GPA up!' },
     ];
     case 'faculty': return [
-      { label: 'Attend lecture (90 mins)', desc: 'Attendance + preparation. The lecturer said “this course is very simple.”', effect: { label: 'Lecture', attendance: 1, academics: 12, needs: { energy: -8, hunger: -6, social: 4 }, minutes: 90 }, result: 'Lecture done. Notes captured, brain loaded 📚' },
+      { label: 'Attend lecture (90 mins)', desc: 'Attendance + preparation. Beware: impromptu tests happen here. The lecturer said “this course is very simple.”', action: 'lecture', effect: { label: 'Lecture', attendance: 1, academics: 12, needs: { energy: -8, hunger: -6, social: 4 }, minutes: 90 }, result: 'Lecture done. Notes captured, brain loaded 📚' },
+      { label: '📚 Revision quiz (your course)', desc: 'Voluntary 5-question quiz from your department. Test yourself before the lecturer does.', action: 'quiz-revision', effect: { label: 'Revision quiz' }, result: '' },
       { label: 'Ask the lecturer a question', desc: 'Bold move. Preparation and confidence up.', effect: { label: 'Asked question', academics: 5, needs: { social: 3 }, minutes: 20 }, result: 'Good question! The lecturer nods approvingly.' },
       { label: 'Gist outside with coursemates', desc: 'Skip the seriousness, enjoy small.', effect: { label: 'Gist session', academics: -2, needs: { fun: 12, social: 10 }, minutes: 45 }, result: 'Sweet gist. Campus news updated 😂' },
     ];
@@ -850,6 +1134,7 @@ function buildingChoices(id: string, save: SaveState): Choice[] {
       { label: 'Study seriously (2 hours)', desc: 'Big preparation boost. Energy and hunger will drop.', effect: { label: 'Library study', academics: 15, flags: { studied: true }, needs: { energy: -10, hunger: -6, comfort: -4 }, minutes: 120 }, result: 'Deep study session complete. First class loading…' },
       { label: 'Finish your assignment', desc: 'Get it done before the deadline wahala.', effect: { label: 'Assignment', academics: 10, flags: { studied: true }, needs: { energy: -7 }, minutes: 75 }, result: 'Assignment submitted. Peace of mind restored.' },
       { label: 'Read a novel & relax', desc: 'Fun up, stress down.', effect: { label: 'Leisure reading', needs: { fun: 14, comfort: 8 }, minutes: 60 }, result: 'A good story and quiet AC. Bliss.' },
+      { label: '📚 Revision quiz (your course)', desc: 'Voluntary 5-question quiz from your department, quiet-library edition.', action: 'quiz-revision', effect: { label: 'Revision quiz' }, result: '' },
     ];
     case 'hostel': return [
       { label: 'Sleep till morning 🌙', desc: 'Restore energy, advance to the next day. Allowance may land.', effect: { label: 'Sleep', sleep: true, flags: { visitedHostel: true } }, result: 'You slept well. New day, new hustle ☀️' },

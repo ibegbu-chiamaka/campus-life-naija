@@ -1,10 +1,16 @@
 import Phaser from 'phaser';
 import { CampusScene, type SceneBridge } from './CampusScene';
+import { InteriorScene } from './InteriorScene';
 import type { Character } from './data';
 
 export interface GameHandle {
   scene: CampusScene;
   destroy: () => void;
+  enterInterior: (buildingId: string, startPos?: { gx: number; gy: number }) => void;
+  exitInterior: (outdoorPos: { gx: number; gy: number }) => void;
+  goTo: (gx: number, gy: number) => void;
+  teleport: (gx: number, gy: number) => void;
+  setPaused: (p: boolean) => void;
 }
 
 /** Boots Phaser inside a React-owned container. Phaser owns the world only. */
@@ -13,8 +19,10 @@ export function createGame(
   character: Character,
   startPos: { gx: number; gy: number },
   bridge: SceneBridge,
+  startInterior?: { buildingId: string; gx: number; gy: number } | null,
 ): GameHandle {
-  const scene = new CampusScene();
+  const campus = new CampusScene();
+  const interior = new InteriorScene();
   const game = new Phaser.Game({
     type: Phaser.AUTO,
     parent,
@@ -27,6 +35,35 @@ export function createGame(
     render: { antialias: true },
     scene: [],
   });
-  game.scene.add('campus', scene, true, { character, startPos, bridge });
-  return { scene, destroy: () => game.destroy(true) };
+  game.scene.add('campus', campus, false);
+  game.scene.add('interior', interior, false);
+  if (startInterior) {
+    game.scene.start('interior', {
+      character, buildingId: startInterior.buildingId, bridge,
+      startPos: { gx: startInterior.gx, gy: startInterior.gy },
+    });
+  } else {
+    game.scene.start('campus', { character, startPos, bridge });
+  }
+  const active = () => (game.scene.isActive('interior') ? interior : campus);
+  return {
+    scene: campus,
+    destroy: () => game.destroy(true),
+    enterInterior: (buildingId, pos) => {
+      game.scene.stop('campus');
+      game.scene.start('interior', { character, buildingId, bridge, startPos: pos });
+    },
+    exitInterior: (outdoorPos) => {
+      game.scene.stop('interior');
+      game.scene.start('campus', { character, startPos: outdoorPos, bridge });
+    },
+    goTo: (gx, gy) => active().goTo(gx, gy),
+    teleport: (gx, gy) => {
+      if (game.scene.isActive('interior')) {
+        game.scene.stop('interior');
+        game.scene.start('campus', { character, startPos: { gx, gy }, bridge });
+      } else campus.teleport(gx, gy);
+    },
+    setPaused: (p) => { campus.setPaused(p); interior.setPaused(p); },
+  };
 }
