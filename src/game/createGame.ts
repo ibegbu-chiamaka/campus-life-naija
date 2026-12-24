@@ -33,6 +33,8 @@ export function createGame(
       height: parent.clientHeight || window.innerHeight,
     },
     render: { antialias: true },
+    // Never capture keys: WASD/arrows must reach text inputs (chat, name, email).
+    input: { keyboard: { capture: [] } },
     scene: [],
   });
   game.scene.add('campus', campus, false);

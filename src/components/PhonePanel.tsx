@@ -30,6 +30,7 @@ export default function PhonePanel(props: {
   onSendGroup: (text: string) => void;
   onMarkRead: (thread: string) => void;
   onMarkAlertsRead: () => void;
+  onThreadChange?: (thread: string | null) => void;
 }) {
   const { save } = props;
   const [tab, setTab] = useState<Tab>('chats');
@@ -44,6 +45,8 @@ export default function PhonePanel(props: {
   const threadMessages = openThread === 'group'
     ? save.groupChat
     : openThread ? save.chats[openThread] ?? [] : [];
+
+  useEffect(() => { props.onThreadChange?.(openThread); }, [openThread]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });

@@ -187,21 +187,24 @@ p { line-height: 1.55; }
   position: absolute; left: 50%; transform: translateX(-50%);
   bottom: calc(12px + env(safe-area-inset-bottom)); z-index: 10;
   display: flex; gap: 4px; background: rgba(255,253,245,0.95); border-radius: 22px;
-  padding: 7px; box-shadow: 0 12px 32px rgba(8,45,28,0.32); max-width: 96vw;
+  padding: 7px; box-shadow: 0 12px 32px rgba(8,45,28,0.32); max-width: 98vw;
+  overflow-x: auto; scrollbar-width: none;
 }
+.toolbar::-webkit-scrollbar { display: none; }
 .toolbar button {
   border: 0; background: transparent; border-radius: 16px; padding: 7px 11px;
   display: grid; justify-items: center; gap: 1px; color: var(--ink); min-width: 52px;
 }
 .toolbar button span { font-size: 1.3rem; line-height: 1; }
-.toolbar button small { font-size: 0.64rem; font-weight: 800; color: var(--muted); }
+.toolbar button { flex: none; }
+.toolbar button small { font-size: 0.64rem; font-weight: 800; color: var(--muted); white-space: nowrap; }
 .toolbar button.on { background: #e3f2d8; }
 .toolbar button.on small { color: var(--green); }
 
 /* ── Panels / dialogue / events ────────────────────────────────────────── */
 .panel {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-  z-index: 20; width: min(620px, 94vw); max-height: min(84dvh, 760px);
+  z-index: 20; width: min(620px, 94vw); max-height: min(92dvh, 760px);
   background: var(--card); border-radius: 26px; box-shadow: var(--shadow);
   border: 3px solid rgba(245,179,1,0.55); display: flex; flex-direction: column;
   animation: pop 0.18s ease-out;
@@ -250,7 +253,7 @@ p { line-height: 1.55; }
 
 .toasts {
   position: absolute; left: 50%; bottom: calc(150px + env(safe-area-inset-bottom));
-  transform: translateX(-50%); z-index: 30; display: grid; gap: 8px;
+  transform: translateX(-50%); z-index: 15; display: grid; gap: 8px;
   justify-items: center; pointer-events: none; width: min(560px, 94vw);
 }
 .toast {
@@ -396,3 +399,15 @@ p { line-height: 1.55; }
 }
 .phone-list { flex: 1; min-height: 0; }
 .thread { min-height: 0; }
+
+/* Quiz Next/Collect stays visible on short screens */
+.panel.quiz .panel-body { min-height: 0; }
+.panel.quiz .btn.primary.big.wide {
+  position: sticky; bottom: -26px; margin-top: 4px;
+  box-shadow: 0 -8px 24px rgba(255,253,245,0.95), 0 10px 24px rgba(8,45,28,0.25);
+}
+@media (max-height: 640px) {
+  .panel { max-height: 96dvh; }
+  .panel.phone { height: 96dvh; }
+  .panel-body { padding: 18px 16px; }
+}

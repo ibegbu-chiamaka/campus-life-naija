@@ -104,6 +104,9 @@ export default function App() {
   const saveRef = useRef<SaveState | null>(null);
   const nearbyRef = useRef<NearbyTarget | null>(null);
   const modalRef = useRef(false);
+  const panelRef = useRef<Panel>(null);
+  const openThreadRef = useRef<string | null>(null);
+  panelRef.current = panel;
   saveRef.current = save;
   nearbyRef.current = nearby;
   const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt);
@@ -203,6 +206,7 @@ export default function App() {
       setTimeout(() => toast(`🎓 Mission complete: ${m.title} (+${naira(m.reward)})${next ? ` Next: ${next.title}` : ' — Free play unlocked!'}`), 350);
     }
     s.savedAt = new Date().toISOString();
+    saveRef.current = s; // sync now: a following update in the same tick must build on this, not overwrite it
     setSave(s);
     if (resultMsg) toast(resultMsg);
     beep();
@@ -269,6 +273,7 @@ export default function App() {
       const s: SaveState = JSON.parse(JSON.stringify(saveRef.current ?? cur));
       s.interior = { buildingId: id, gx: 8, gy: 11.2 };
       if (id === 'hostel') s.flags.visitedHostel = true;
+      saveRef.current = s;
       setSave(s);
       setFading(false);
       const b = BUILDINGS.find((x) => x.id === id);
@@ -289,6 +294,7 @@ export default function App() {
       const s: SaveState = JSON.parse(JSON.stringify(saveRef.current ?? cur));
       s.interior = null;
       if (b) s.pos = { ...b.door };
+      saveRef.current = s;
       setSave(s);
       setFading(false);
     }, 380);
@@ -355,6 +361,7 @@ export default function App() {
             `Your ${k} is at ${Math.round(s.needs[k])}/100. Take care of yourself, abeg.`);
         }
       }
+      saveRef.current = s;
       setSave(s);
     }, 1000);
     const events = setInterval(() => {
@@ -365,6 +372,7 @@ export default function App() {
         setEvent(ev);
         const s: SaveState = JSON.parse(JSON.stringify(saveRef.current));
         pushNotification(s, '📌', ev.title.replace(/^\S+\s/, ''), ev.body);
+        saveRef.current = s;
         setSave(s);
       }
     }, 75000);
@@ -374,6 +382,7 @@ export default function App() {
       const msg = GROUP_AMBIENT[Math.floor(Math.random() * GROUP_AMBIENT.length)];
       pushGroup(s, msg.from, msg.text);
       s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
+      saveRef.current = s;
       setSave(s);
     }, 100000);
     return () => { clearInterval(tick); clearInterval(events); clearInterval(ambient); };
@@ -384,6 +393,7 @@ export default function App() {
     const character = { ...draft, nickname: draft.nickname.trim() || draft.firstName.trim() };
     const s = newSave(character);
     localStorage.setItem(SAVE_KEY, JSON.stringify(s));
+    saveRef.current = s;
     setSave(s);
     setInteriorId(null);
     setPanel(null); setBuildingId(null); setNpcId(null); setEvent(null);
@@ -394,6 +404,7 @@ export default function App() {
   const continueGame = () => {
     const s = loadStoredSave();
     if (!s) { toast('No saved game found on this device.'); setHasSave(false); return; }
+    saveRef.current = s;
     setSave(s);
     setInteriorId(s.interior?.buildingId ?? null);
     setScreen('game');
@@ -489,6 +500,7 @@ export default function App() {
     pushGroup(s, 'classrep', '🚨 IMPROMPTU TEST ALERT! Lecturer just announced a test. Everybody to the lecture hall NOW. No time to cram o!');
     s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
     pushNotification(s, '📝', 'Impromptu test!', 'Your lecturer announced a surprise test. Take it or dodge it — your choice, your consequence.');
+    saveRef.current = s;
     setSave(s);
     setTestPrompt(true);
   }, []);
@@ -513,6 +525,7 @@ export default function App() {
     s.lastTestDay = s.day;
     pushGroup(s, 'tunde', 'Who else dodge that test? 😂 Make una no tell lecturer o.');
     pushNotification(s, '🏃', 'You dodged the test', 'You escaped, but your preparation dipped and the lecturer noticed your empty seat.');
+    saveRef.current = s;
     setSave(s);
     toast('You dodged the test 🏃 Preparation -3. The lecturer noticed sha…');
   };
@@ -558,6 +571,7 @@ export default function App() {
       pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)}.`);
       s.missionIndex += 1;
     }
+    saveRef.current = s;
     setSave(s);
     toast(`📝 ${result.score}/${result.total} — Grade ${grade}${pct >= 0.8 ? ' · +₦2,000 reward!' : ''}`);
     beep();
@@ -588,22 +602,32 @@ export default function App() {
       s.chats = { ...s.chats, [thread]: [...(s.chats[thread] ?? []), msg].slice(-80) };
     }
     if (countUnread) s.unread = { ...s.unread, [thread]: (s.unread[thread] ?? 0) + 1 };
+    saveRef.current = s; // sync now (see applyEffect) — replies were being overwritten by the next update
     setSave(s);
   };
+
+  const viewingThread = (thread: string) =>
+    panelRef.current === 'phone' && openThreadRef.current === thread;
 
   const sendChat = (npcId: string, text: string) => {
     const cur = saveRef.current;
     if (!cur) return;
     appendChat(npcId, { id: uid(), from: 'me', text, day: cur.day, time: fmtTime(cur.minutes) }, false);
     setTyping(npcId);
+    // Real-time timer: fires even while the phone panel is open / game clock paused.
     setTimeout(() => {
-      setTyping(null);
+      setTyping((t) => (t === npcId ? null : t));
       const now = saveRef.current;
       if (!now) return;
       const reply = npcChatReply(npcId, text, now.character.nickname || now.character.firstName);
-      appendChat(npcId, { id: uid(), from: npcId, text: reply, day: now.day, time: fmtTime(now.minutes) }, false);
+      const unseen = !viewingThread(npcId);
+      appendChat(npcId, { id: uid(), from: npcId, text: reply, day: now.day, time: fmtTime(now.minutes) }, unseen);
       applyEffect({ label: `Chat with ${npcId}`, relationship: { id: npcId, delta: 2 }, needs: { social: 4 } });
-    }, 1400 + Math.random() * 1400);
+      if (unseen && panelRef.current !== 'phone') {
+        const name = NPCS.find((n) => n.id === npcId)?.name ?? 'Your friend';
+        toast(`💬 ${name} replied — open your Phone to read it.`);
+      }
+    }, 1800 + Math.random() * 1400);
   };
 
   const sendGroup = (text: string) => {
@@ -611,14 +635,19 @@ export default function App() {
     if (!cur) return;
     appendChat('group', { id: uid(), from: 'me', text, day: cur.day, time: fmtTime(cur.minutes) }, false);
     setTyping('group');
-    setTimeout(() => {
-      setTyping(null);
-      const now = saveRef.current;
-      if (!now) return;
-      for (const r of groupReply(text))
-        appendChat('group', { id: uid(), from: r.from, text: r.text, day: now.day, time: fmtTime(now.minutes) }, false);
-      applyEffect({ label: 'Class group chat', needs: { social: 5, fun: 3 } });
-    }, 1500 + Math.random() * 1500);
+    const replies = groupReply(text);
+    replies.forEach((r, i) => {
+      setTimeout(() => {
+        const now = saveRef.current;
+        if (!now) return;
+        appendChat('group', { id: uid(), from: r.from, text: r.text, day: now.day, time: fmtTime(now.minutes) },
+          !viewingThread('group'));
+        if (i === replies.length - 1) {
+          setTyping((t) => (t === 'group' ? null : t));
+          applyEffect({ label: 'Class group chat', needs: { social: 5, fun: 3 } });
+        }
+      }, 1600 + i * 1500 + Math.random() * 700);
+    });
   };
 
   const markRead = (thread: string) => {
@@ -1013,9 +1042,10 @@ export default function App() {
 
       {panel === 'phone' && (
         <PhonePanel save={save} typing={typing}
-          onClose={() => setPanel(null)}
+          onClose={() => { setPanel(null); openThreadRef.current = null; }}
           onSendChat={sendChat} onSendGroup={sendGroup}
-          onMarkRead={markRead} onMarkAlertsRead={markAlertsRead} />
+          onMarkRead={markRead} onMarkAlertsRead={markAlertsRead}
+          onThreadChange={(t) => { openThreadRef.current = t; }} />
       )}
 
       {/* Impromptu test prompt */}

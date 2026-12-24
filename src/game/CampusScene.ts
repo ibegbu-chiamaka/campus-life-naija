@@ -1,4 +1,5 @@
 import Phaser from 'phaser';
+import { isTypingTarget } from '../lib/keyboard';
 import {
   BUILDINGS, LAMPS, NPCS, TREES, WORLD_H, WORLD_W,
   isBlocked, isPath, type Character, type NpcDef,
@@ -230,8 +231,9 @@ export class CampusScene extends Phaser.Scene {
     this.scale.on('resize', () => this.fitZoom());
 
     const kb = this.input.keyboard!;
-    this.keys = kb.addKeys('W,A,S,D,UP,DOWN,LEFT,RIGHT') as Record<string, Phaser.Input.Keyboard.Key>;
-    kb.on('keydown-E', () => this.bridge.onInteractKey());
+    // enableCapture=false: Phaser must not preventDefault WASD/arrows, or typing in chat/name/email inputs loses those letters.
+    this.keys = kb.addKeys('W,A,S,D,UP,DOWN,LEFT,RIGHT', false) as Record<string, Phaser.Input.Keyboard.Key>;
+    kb.on('keydown-E', () => { if (!isTypingTarget()) this.bridge.onInteractKey(); });
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
       if (this.pausedGame) return;
@@ -455,10 +457,12 @@ export class CampusScene extends Phaser.Scene {
   private updatePlayer(dt: number, time: number) {
     let vx = 0, vy = 0;
     const k = this.keys;
-    if (k.W.isDown || k.UP.isDown) { vx -= 1; vy -= 1; }
-    if (k.S.isDown || k.DOWN.isDown) { vx += 1; vy += 1; }
-    if (k.A.isDown || k.LEFT.isDown) { vx -= 1; vy += 1; }
-    if (k.D.isDown || k.RIGHT.isDown) { vx += 1; vy -= 1; }
+    if (!isTypingTarget()) { // never move while typing in chat/name/email inputs
+      if (k.W.isDown || k.UP.isDown) { vx -= 1; vy -= 1; }
+      if (k.S.isDown || k.DOWN.isDown) { vx += 1; vy += 1; }
+      if (k.A.isDown || k.LEFT.isDown) { vx -= 1; vy += 1; }
+      if (k.D.isDown || k.RIGHT.isDown) { vx += 1; vy -= 1; }
+    }
     let moving = false;
     if (vx || vy) {
       this.path = [];
