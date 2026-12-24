@@ -1,0 +1,970 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import CharacterPreview from './components/CharacterPreview';
+import { createGame, type GameHandle } from './game/createGame';
+import type { NearbyTarget } from './game/CampusScene';
+import {
+  BACKGROUNDS, BOTTOM_COLOURS, BUILDINGS, COURSES, CREDIT_UNITS, DEPARTMENTS,
+  GENDERS, HAIR_COLOURS, HAIR_STYLES, ITEMS, MISSIONS, NEED_LABELS, NPCS,
+  PERSONALITIES, SAVE_KEY, SETTINGS_KEY, SHOE_COLOURS, SKIN_TONES, TOP_COLOURS,
+  fmtTime, gpaOf, moodOf, naira, newSave,
+  type Character, type NeedKey, type SaveState,
+} from './game/data';
+import { supabase, supabaseConfigured } from './lib/supabase';
+
+type Screen = 'menu' | 'intro' | 'create' | 'game';
+type Panel = 'profile' | 'academics' | 'wallet' | 'friends' | 'inventory' | 'map' | 'missions' | null;
+
+interface Effect {
+  money?: number;
+  needs?: Partial<Record<NeedKey, number>>;
+  academics?: number;
+  attendance?: number;
+  inventory?: Record<string, number>;
+  flags?: Record<string, boolean>;
+  relationship?: { id: string; delta: number };
+  minutes?: number;
+  sleep?: boolean;
+  label: string; // transaction / log label
+}
+interface Choice { label: string; desc: string; effect: Effect; result: string }
+interface GameEvent { title: string; body: string; choices: Choice[] }
+
+const clamp = (v: number) => Math.max(0, Math.min(100, v));
+const uid = () => Math.random().toString(36).slice(2, 9);
+
+function loadStoredSave(): SaveState | null {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SaveState;
+    return parsed.version === 1 && parsed.character ? parsed : null;
+  } catch { return null; }
+}
+
+const defaultCharacter: Character = {
+  firstName: '', lastName: '', nickname: '', gender: 'Female',
+  skin: SKIN_TONES[1], hairStyle: 'Braids', hairColour: HAIR_COLOURS[0],
+  topColour: TOP_COLOURS[0], bottomColour: BOTTOM_COLOURS[0], shoeColour: SHOE_COLOURS[0],
+  department: DEPARTMENTS[0], personality: PERSONALITIES[0], background: 'average',
+};
+
+export default function App() {
+  const [screen, setScreen] = useState<Screen>('menu');
+  const [save, setSave] = useState<SaveState | null>(null);
+  const [hasSave, setHasSave] = useState(() => loadStoredSave() !== null);
+  const [draft, setDraft] = useState<Character>(defaultCharacter);
+  const [introStep, setIntroStep] = useState(0);
+  const [panel, setPanel] = useState<Panel>(null);
+  const [buildingId, setBuildingId] = useState<string | null>(null);
+  const [npcId, setNpcId] = useState<string | null>(null);
+  const [npcReply, setNpcReply] = useState('');
+  const [event, setEvent] = useState<GameEvent | null>(null);
+  const [nearby, setNearby] = useState<NearbyTarget | null>(null);
+  const [toasts, setToasts] = useState<{ id: string; text: string }[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [sound, setSound] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}').sound !== false; }
+    catch { return true; }
+  });
+  const [cloudEmail, setCloudEmail] = useState('');
+  const [cloudMsg, setCloudMsg] = useState('');
+  const [cloudUser, setCloudUser] = useState<string | null>(null);
+
+  const canvasHostRef = useRef<HTMLDivElement>(null);
+  const gameRef = useRef<GameHandle | null>(null);
+  const saveRef = useRef<SaveState | null>(null);
+  const nearbyRef = useRef<NearbyTarget | null>(null);
+  const modalRef = useRef(false);
+  saveRef.current = save;
+  nearbyRef.current = nearby;
+  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings);
+  modalRef.current = modalOpen;
+
+  const toast = useCallback((text: string) => {
+    const id = uid();
+    setToasts((t) => [...t.slice(-3), { id, text }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4200);
+  }, []);
+
+  const beep = useCallback(() => {
+    if (!sound) return;
+    try {
+      const ctx = new AudioContext();
+      const o = ctx.createOscillator(); const g = ctx.createGain();
+      o.frequency.value = 660; g.gain.value = 0.04;
+      o.connect(g); g.connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.09);
+    } catch { /* sound is optional */ }
+  }, [sound]);
+
+  // ── Core effect / mission engine ──────────────────────────────────────────
+  const missionMet = (s: SaveState, id: string): boolean => {
+    switch (id) {
+      case 'register': return Boolean(s.flags.registered);
+      case 'hostel': return Boolean(s.flags.visitedHostel);
+      case 'roommate': return Boolean(s.flags.metRoommate);
+      case 'lecture': return s.attendance >= 1;
+      case 'friend': return Object.values(s.relationships).some((v) => v >= 30);
+      case 'assignment': return Boolean(s.flags.studied);
+      case 'allowance': return Boolean(s.flags.boughtMeal) && s.money > 0;
+      case 'test': return s.academics >= 40;
+      default: return false;
+    }
+  };
+
+  const applyEffect = useCallback((effect: Effect, resultMsg?: string): boolean => {
+    const cur = saveRef.current;
+    if (!cur) return false;
+    if (effect.money && effect.money < 0 && cur.money + effect.money < 0) {
+      toast(`Not enough money — you need ${naira(effect.money)} but have ${naira(cur.money)}.`);
+      return false;
+    }
+    const s: SaveState = JSON.parse(JSON.stringify(cur));
+    if (effect.sleep) {
+      s.day += 1;
+      s.minutes = 7 * 60;
+      s.needs.energy = 100;
+      s.needs.hunger = clamp(s.needs.hunger - 15);
+      s.needs.hygiene = clamp(s.needs.hygiene - 10);
+      s.needs.comfort = clamp(s.needs.comfort + 10);
+      for (const k of Object.keys(s.flags)) if (k.startsWith('talked_') || k === 'calledHome') delete s.flags[k];
+      if (Math.random() < 0.45) {
+        const amt = s.character.background === 'comfortable' ? 20000
+          : s.character.background === 'average' ? 10000 : 5000;
+        s.money += amt;
+        s.transactions.unshift({ id: uid(), label: 'Allowance from home', amount: amt, day: s.day, time: fmtTime(s.minutes) });
+        setTimeout(() => toast(`📱 Alert! Allowance from home: +${naira(amt)}`), 600);
+      }
+    }
+    if (effect.money) {
+      s.money += effect.money;
+      s.transactions.unshift({
+        id: uid(), label: effect.label, amount: effect.money,
+        day: s.day, time: fmtTime(s.minutes),
+      });
+      s.transactions = s.transactions.slice(0, 60);
+    }
+    if (effect.needs) for (const [k, v] of Object.entries(effect.needs))
+      s.needs[k as NeedKey] = clamp(s.needs[k as NeedKey] + (v ?? 0));
+    if (effect.academics) {
+      s.academics = clamp(s.academics + effect.academics);
+      const codes = Object.keys(s.courseProgress);
+      const code = codes[Math.floor(Math.random() * codes.length)];
+      s.courseProgress[code] = clamp(s.courseProgress[code] + Math.abs(effect.academics));
+    }
+    if (effect.attendance) s.attendance += effect.attendance;
+    if (effect.inventory) for (const [k, v] of Object.entries(effect.inventory))
+      s.inventory[k] = Math.max(0, (s.inventory[k] ?? 0) + v);
+    if (effect.flags) Object.assign(s.flags, effect.flags);
+    if (effect.relationship) {
+      const id = effect.relationship.id;
+      s.relationships[id] = clamp((s.relationships[id] ?? 10) + effect.relationship.delta);
+    }
+    if (effect.minutes) s.minutes += effect.minutes;
+
+    // Mission chain
+    while (s.missionIndex < MISSIONS.length && missionMet(s, MISSIONS[s.missionIndex].id)) {
+      const m = MISSIONS[s.missionIndex];
+      s.money += m.reward;
+      s.transactions.unshift({ id: uid(), label: `Mission reward: ${m.title}`, amount: m.reward, day: s.day, time: fmtTime(s.minutes) });
+      s.missionIndex += 1;
+      const next = MISSIONS[s.missionIndex];
+      setTimeout(() => toast(`🎓 Mission complete: ${m.title} (+${naira(m.reward)})${next ? ` Next: ${next.title}` : ' — Free play unlocked!'}`), 350);
+    }
+    s.savedAt = new Date().toISOString();
+    setSave(s);
+    if (resultMsg) toast(resultMsg);
+    beep();
+    return true;
+  }, [toast, beep]);
+
+  // ── Persistence ───────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (save) {
+      localStorage.setItem(SAVE_KEY, JSON.stringify(save));
+      setHasSave(true);
+    }
+  }, [save]);
+
+  useEffect(() => {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({ sound }));
+  }, [sound]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data }) => setCloudUser(data.session?.user.email ?? null));
+    const { data } = supabase.auth.onAuthStateChange((_e, session) =>
+      setCloudUser(session?.user.email ?? null));
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  // ── Phaser mount ──────────────────────────────────────────────────────────
+  const openNpc = useCallback((id: string) => {
+    if (modalRef.current) return;
+    setNpcReply('');
+    setNpcId(id);
+    if (id === 'blessing') {
+      setTimeout(() => applyEffect({ label: 'Met roommate', flags: { metRoommate: true } }), 50);
+    }
+  }, [applyEffect]);
+
+  const interact = useCallback(() => {
+    const t = nearbyRef.current;
+    if (!t || modalRef.current) return;
+    if (t.kind === 'npc') openNpc(t.id);
+    else {
+      setBuildingId(t.id);
+      if (t.id === 'hostel')
+        setTimeout(() => applyEffect({ label: 'Found hostel', flags: { visitedHostel: true } }), 50);
+    }
+  }, [openNpc, applyEffect]);
+
+  useEffect(() => {
+    if (screen !== 'game' || !save || !canvasHostRef.current || gameRef.current) return;
+    gameRef.current = createGame(canvasHostRef.current, save.character, save.pos, {
+      onNearby: (t) => setNearby(t),
+      onNpcClick: (id) => openNpc(id),
+      onInteractKey: () => interact(),
+      onMove: (gx, gy) => {
+        const cur = saveRef.current;
+        if (!cur) return;
+        if (Math.abs(cur.pos.gx - gx) < 0.05 && Math.abs(cur.pos.gy - gy) < 0.05) return;
+        setSave({ ...cur, pos: { gx, gy } });
+      },
+    });
+    return () => { gameRef.current?.destroy(); gameRef.current = null; };
+    // Mount once per game session; character/pos changes are handled in-world.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
+
+  useEffect(() => { gameRef.current?.scene.setPaused(modalOpen); }, [modalOpen]);
+
+  // ── Clock, needs decay, random events ─────────────────────────────────────
+  useEffect(() => {
+    if (screen !== 'game') return;
+    const tick = setInterval(() => {
+      if (modalRef.current || !saveRef.current) return;
+      const s: SaveState = JSON.parse(JSON.stringify(saveRef.current));
+      s.minutes += 2; // 1 real second = 2 game minutes
+      const late = s.minutes >= 23 * 60 || s.minutes < 5 * 60;
+      s.needs.hunger = clamp(s.needs.hunger - 0.14);
+      s.needs.energy = clamp(s.needs.energy - (late ? 0.35 : 0.1));
+      s.needs.hygiene = clamp(s.needs.hygiene - 0.05);
+      s.needs.social = clamp(s.needs.social - 0.07);
+      s.needs.fun = clamp(s.needs.fun - 0.08);
+      s.needs.comfort = clamp(s.needs.comfort - 0.05);
+      if (s.minutes >= 1440) { s.minutes -= 1440; s.day += 1; }
+      setSave(s);
+    }, 1000);
+    const events = setInterval(() => {
+      if (modalRef.current || !saveRef.current || Math.random() > 0.4) return;
+      setEvent(pickEvent(saveRef.current));
+    }, 75000);
+    return () => { clearInterval(tick); clearInterval(events); };
+  }, [screen]);
+
+  // ── Screen actions ────────────────────────────────────────────────────────
+  const startNewGame = () => {
+    const character = { ...draft, nickname: draft.nickname.trim() || draft.firstName.trim() };
+    const s = newSave(character);
+    localStorage.setItem(SAVE_KEY, JSON.stringify(s));
+    setSave(s);
+    setPanel(null); setBuildingId(null); setNpcId(null); setEvent(null);
+    setScreen('game');
+    setTimeout(() => toast(`Welcome to Naija State University, ${character.nickname}! Head to the Admin Block to register.`), 800);
+  };
+
+  const continueGame = () => {
+    const s = loadStoredSave();
+    if (!s) { toast('No saved game found on this device.'); setHasSave(false); return; }
+    setSave(s);
+    setScreen('game');
+  };
+
+  const resetSave = () => {
+    if (!window.confirm('Delete your saved game on this device? This cannot be undone.')) return;
+    localStorage.removeItem(SAVE_KEY);
+    setHasSave(false);
+    setSave(null);
+    setShowSettings(false);
+    setPanel(null);
+    setScreen('menu');
+    toast('Save deleted. Fresh admission, fresh story.');
+  };
+
+  const building = BUILDINGS.find((b) => b.id === buildingId);
+  const npc = NPCS.find((n) => n.id === npcId);
+  const mission = save ? MISSIONS[save.missionIndex] : undefined;
+
+  // ── Menu / intro / creator ────────────────────────────────────────────────
+  if (screen !== 'game') {
+    return (
+      <div className="shell">
+        {screen === 'menu' && (
+          <main className="menu">
+            <div className="menu-sky" aria-hidden="true">
+              <div className="sun" />
+              <div className="skyline">
+                <span className="bld b1" /><span className="bld b2" /><span className="bld b3" />
+                <span className="bld b4" /><span className="bld b5" /><span className="bld b6" />
+              </div>
+              <div className="menu-ground" />
+            </div>
+            <div className="menu-card">
+              <p className="eyebrow">Naija State University presents</p>
+              <h1>Campus Life <span>Naija</span></h1>
+              <p className="tagline">Your Admission. Your Hustle. Your Story.</p>
+              <p className="menu-blurb">
+                Create your student, explore an isometric campus, attend lectures,
+                make friends, manage your allowance and survive first semester —
+                one decision at a time.
+              </p>
+              <div className="menu-actions">
+                <button className="btn primary big" onClick={() => {
+                  if (hasSave && !window.confirm('Start a new game? Your current save will be replaced when you finish creating your character.')) return;
+                  setIntroStep(0); setScreen('intro');
+                }}>🎓 New Game</button>
+                <button className="btn big" disabled={!hasSave} onClick={continueGame}>
+                  ▶ Continue{hasSave ? '' : ' (no save yet)'}
+                </button>
+                <button className="btn big ghost" onClick={() => setShowSettings(true)}>⚙ Settings</button>
+              </div>
+              <p className="fineprint">
+                Plays free as guest — progress saves on this device.
+                {supabaseConfigured ? ' Cloud save is available in your profile.' : ''}
+              </p>
+            </div>
+          </main>
+        )}
+
+        {screen === 'intro' && (
+          <main className="intro">
+            <div className="intro-card">
+              <p className="eyebrow">Admission letter · NSU</p>
+              {introStep === 0 && (<>
+                <h2>Dear {draft.firstName || 'future student'},</h2>
+                <p>Congratulations! You have been offered admission into <strong>Naija State University</strong>.
+                Your journey — lectures, hostel life, new friends, tight allowances and big dreams — starts now.</p>
+              </>)}
+              {introStep === 1 && (<>
+                <h2>How campus works</h2>
+                <p>Move with <strong>WASD / arrow keys</strong> or <strong>tap where you want to go</strong>.
+                Walk up to buildings and students, then press <strong>E</strong> or the Interact button.
+                Watch your needs, your wallet and your GPA — every decision has a consequence.</p>
+              </>)}
+              {introStep === 2 && (<>
+                <h2>Your first semester</h2>
+                <p>Register at Admin, find your hostel, meet your roommate and attend your first lecture.
+                After that, the campus is yours. Ready to create your student?</p>
+              </>)}
+              <div className="row gap">
+                <button className="btn ghost" onClick={() => setScreen('create')}>Skip intro</button>
+                {introStep < 2
+                  ? <button className="btn primary" onClick={() => setIntroStep(introStep + 1)}>Next →</button>
+                  : <button className="btn primary" onClick={() => setScreen('create')}>Create my student →</button>}
+              </div>
+              <div className="dots">{[0, 1, 2].map((i) => <span key={i} className={i === introStep ? 'on' : ''} />)}</div>
+            </div>
+          </main>
+        )}
+
+        {screen === 'create' && (
+          <Creator draft={draft} setDraft={setDraft}
+            onBack={() => setScreen('menu')} onStart={startNewGame} />
+        )}
+
+        {showSettings && (
+          <SettingsModal sound={sound} setSound={setSound} hasSave={hasSave}
+            onReset={resetSave} onClose={() => setShowSettings(false)} />
+        )}
+        <Toasts toasts={toasts} />
+      </div>
+    );
+  }
+
+  if (!save) return null;
+  const c = save.character;
+  const mood = moodOf(save.needs);
+
+  // ── In-game ───────────────────────────────────────────────────────────────
+  return (
+    <div className="shell game-shell">
+      <div className="canvas-host" ref={canvasHostRef} />
+
+      {/* HUD */}
+      <header className="hud-top">
+        <div className="hud-card identity">
+          <div className="portrait"><CharacterPreview c={c} size={44} /></div>
+          <div>
+            <strong>{c.nickname}</strong>
+            <small>100 Level · First Semester</small>
+            <small>{mood.label}</small>
+          </div>
+        </div>
+        <div className="hud-card clock">
+          <strong>Day {save.day}</strong>
+          <small>{fmtTime(save.minutes)}</small>
+        </div>
+        <button className="hud-card wallet" onClick={() => setPanel('wallet')}>
+          <strong>{naira(save.money)}</strong>
+          <small>Wallet</small>
+        </button>
+      </header>
+
+      <aside className="needs-card" aria-label="Student needs">
+        {(Object.keys(NEED_LABELS) as NeedKey[]).map((k) => (
+          <div className="need" key={k}>
+            <span>{NEED_LABELS[k]}</span>
+            <div className="bar"><i style={{ width: `${save.needs[k]}%` }}
+              className={save.needs[k] < 30 ? 'low' : save.needs[k] < 55 ? 'mid' : ''} /></div>
+          </div>
+        ))}
+      </aside>
+
+      <button className="mission-card" onClick={() => setPanel('missions')}>
+        {mission ? (<>
+          <small>🎯 Current mission</small>
+          <strong>{mission.title}</strong>
+          <span>{mission.hint}</span>
+        </>) : (<>
+          <small>🎓 First semester complete</small>
+          <strong>Free play</strong>
+          <span>Explore, hustle, socialise — your story continues.</span>
+        </>)}
+      </button>
+
+      {nearby && !modalOpen && (
+        <button className="interact-prompt" onClick={interact}>
+          {nearby.kind === 'npc' ? `💬 Talk to ${nearby.name}` : `🚪 Enter ${nearby.name}`}
+          <kbd>E</kbd>
+        </button>
+      )}
+
+      <nav className="toolbar" aria-label="Game panels">
+        {([
+          ['profile', '🧑', 'Profile'], ['academics', '📚', 'Academics'],
+          ['wallet', '👛', 'Wallet'], ['friends', '🤝', 'Friends'],
+          ['inventory', '🎒', 'Bag'], ['map', '🗺️', 'Map'], ['missions', '🎯', 'Missions'],
+        ] as [Panel, string, string][]).map(([p, icon, label]) => (
+          <button key={label} className={panel === p ? 'on' : ''}
+            onClick={() => setPanel(panel === p ? null : p)}>
+            <span>{icon}</span><small>{label}</small>
+          </button>
+        ))}
+      </nav>
+
+      {/* Panels */}
+      {panel && (
+        <section className="panel" role="dialog" aria-label={`${panel} panel`}>
+          <button className="panel-close" onClick={() => setPanel(null)} aria-label="Close">✕</button>
+          {panel === 'profile' && (
+            <div className="panel-body">
+              <h2>{c.firstName} {c.lastName} “{c.nickname}”</h2>
+              <div className="profile-grid">
+                <CharacterPreview c={c} size={120} />
+                <ul className="facts">
+                  <li><b>Department</b>{c.department}</li>
+                  <li><b>Personality</b>{c.personality}</li>
+                  <li><b>Background</b>{BACKGROUNDS[c.background].label}</li>
+                  <li><b>Level</b>100 Level · First Semester · Day {save.day}</li>
+                  <li><b>Mood</b>{mood.label}</li>
+                  <li><b>Wallet</b>{naira(save.money)}</li>
+                </ul>
+              </div>
+              <h3>Cloud save (optional)</h3>
+              {supabaseConfigured ? (
+                cloudUser ? (
+                  <div className="stack">
+                    <p className="muted">Signed in as {cloudUser}. Guest save on this device stays active too.</p>
+                    <div className="row gap">
+                      <button className="btn primary" onClick={async () => {
+                        const { data } = await supabase!.auth.getUser();
+                        if (!data.user) return setCloudMsg('Please sign in again.');
+                        const { error } = await supabase!.from('player_saves').upsert({
+                          user_id: data.user.id, save_data: saveRef.current,
+                          day: saveRef.current?.day, money: saveRef.current?.money,
+                        });
+                        setCloudMsg(error ? `Cloud save failed: ${error.message}` : 'Saved to the cloud ☁️');
+                      }}>Save to cloud</button>
+                      <button className="btn" onClick={async () => {
+                        const { data } = await supabase!.auth.getUser();
+                        if (!data.user) return setCloudMsg('Please sign in again.');
+                        const { data: row, error } = await supabase!.from('player_saves')
+                          .select('save_data').eq('user_id', data.user.id).maybeSingle();
+                        if (error || !row?.save_data) return setCloudMsg('No cloud save found yet.');
+                        localStorage.setItem(SAVE_KEY, JSON.stringify(row.save_data));
+                        setCloudMsg('Cloud save loaded — reloading…');
+                        setTimeout(() => window.location.reload(), 700);
+                      }}>Load from cloud</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="stack">
+                    <p className="muted">Sign in with a magic link to back up your progress.</p>
+                    <div className="row gap">
+                      <input type="email" placeholder="you@example.com" value={cloudEmail}
+                        onChange={(e) => setCloudEmail(e.target.value)} />
+                      <button className="btn primary" onClick={async () => {
+                        const { error } = await supabase!.auth.signInWithOtp({
+                          email: cloudEmail,
+                          options: { emailRedirectTo: window.location.origin },
+                        });
+                        setCloudMsg(error ? error.message : 'Check your email for the sign-in link 📧');
+                      }}>Email me a link</button>
+                    </div>
+                  </div>
+                )
+              ) : (
+                <p className="muted">Not configured on this deployment — guest saving on this device is fully active.
+                See the README to connect a Supabase project.</p>
+              )}
+              {cloudMsg && <p className="muted">{cloudMsg}</p>}
+              <h3>Settings</h3>
+              <div className="row gap wrap">
+                <button className="btn" onClick={() => setSound(!sound)}>Sound: {sound ? 'On 🔊' : 'Off 🔇'}</button>
+                <button className="btn" onClick={() => { setPanel(null); setScreen('menu'); }}>Main menu</button>
+                <button className="btn danger" onClick={resetSave}>Reset save</button>
+              </div>
+              <p className="muted">Progress autosaves on this device. Refresh the page and Continue to resume.</p>
+            </div>
+          )}
+
+          {panel === 'academics' && (
+            <div className="panel-body">
+              <h2>📚 Academics</h2>
+              <div className="stat-row">
+                <div><strong>{gpaOf(save.academics)}</strong><small>Current GPA / 5.00</small></div>
+                <div><strong>{CREDIT_UNITS}</strong><small>Credit units</small></div>
+                <div><strong>{save.attendance}</strong><small>Lectures attended</small></div>
+                <div><strong>{Math.round(save.academics)}%</strong><small>Preparation</small></div>
+              </div>
+              {COURSES.map((course) => (
+                <div className="course" key={course.code}>
+                  <div><strong>{course.code}</strong><span>{course.name} · {course.units} units</span></div>
+                  <div className="bar wide"><i style={{ width: `${save.courseProgress[course.code] ?? 0}%` }} /></div>
+                  <b>{Math.round(save.courseProgress[course.code] ?? 0)}%</b>
+                </div>
+              ))}
+              <p className="muted">Attend lectures and study at the library to raise your GPA. No carryover for you, IJN 🙏</p>
+            </div>
+          )}
+
+          {panel === 'wallet' && (
+            <div className="panel-body">
+              <h2>👛 Wallet</h2>
+              <p className="balance">{naira(save.money)}</p>
+              <div className="tx-list">
+                {save.transactions.map((t) => (
+                  <div className="tx" key={t.id}>
+                    <div><strong>{t.label}</strong><small>Day {t.day} · {t.time}</small></div>
+                    <b className={t.amount >= 0 ? 'plus' : 'minus'}>
+                      {t.amount >= 0 ? '+' : '−'}{naira(t.amount)}
+                    </b>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {panel === 'friends' && (
+            <div className="panel-body">
+              <h2>🤝 Relationships</h2>
+              {NPCS.map((n) => (
+                <div className="friend" key={n.id}>
+                  <div><strong>{n.name}</strong><small>{n.role}</small></div>
+                  <div className="bar wide"><i style={{ width: `${save.relationships[n.id] ?? 10}%` }} /></div>
+                  <b>{Math.round(save.relationships[n.id] ?? 10)}</b>
+                  <button className="btn small" onClick={() => {
+                    setPanel(null);
+                    gameRef.current?.scene.goTo(n.home.gx, n.home.gy);
+                    toast(`Walking to where ${n.name} usually hangs out…`);
+                  }}>Find</button>
+                </div>
+              ))}
+              <p className="muted">Chat, joke and help people out to build real friendships.</p>
+            </div>
+          )}
+
+          {panel === 'inventory' && (
+            <div className="panel-body">
+              <h2>🎒 Bag</h2>
+              {Object.entries(ITEMS).map(([id, item]) => {
+                const count = save.inventory[id] ?? 0;
+                return (
+                  <div className="friend" key={id}>
+                    <div><strong>{item.icon} {item.name} × {count}</strong><small>{item.blurb}</small></div>
+                    <button className="btn small" disabled={count <= 0} onClick={() => {
+                      const effects: Record<string, Effect> = {
+                        snack: { label: 'Ate meat pie', inventory: { snack: -1 }, needs: { hunger: 25, fun: 5 } },
+                        data: { label: 'Used data bundle', inventory: { data: -1 }, needs: { fun: 15, social: 10 } },
+                        notebook: { label: 'Studied notes', inventory: { notebook: -1 }, academics: 6 },
+                        toiletries: { label: 'Freshened up', inventory: { toiletries: -1 }, needs: { hygiene: 45, comfort: 10 } },
+                      };
+                      applyEffect(effects[id], `Used ${item.name}.`);
+                    }}>Use</button>
+                  </div>
+                );
+              })}
+              <p className="muted">Buy more at the Campus Shops.</p>
+            </div>
+          )}
+
+          {panel === 'map' && (
+            <div className="panel-body">
+              <h2>🗺️ Campus Map — Naija State University</h2>
+              {BUILDINGS.map((b) => (
+                <div className="friend" key={b.id}>
+                  <div><strong>{b.name}</strong><small>{b.blurb}</small></div>
+                  <button className="btn small primary" onClick={() => {
+                    setPanel(null);
+                    gameRef.current?.scene.goTo(b.door.gx, b.door.gy);
+                    toast(`Walking to ${b.name}…`);
+                  }}>Walk there</button>
+                  <button className="btn small ghost" onClick={() => {
+                    setPanel(null);
+                    gameRef.current?.scene.teleport(b.door.gx, b.door.gy);
+                    toast(`You arrived at ${b.name}.`);
+                  }}>Go to</button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {panel === 'missions' && (
+            <div className="panel-body">
+              <h2>🎯 First Semester Missions</h2>
+              {MISSIONS.map((m, i) => (
+                <div className={`mission-row ${i < save.missionIndex ? 'done' : i === save.missionIndex ? 'current' : ''}`} key={m.id}>
+                  <span>{i < save.missionIndex ? '✅' : i === save.missionIndex ? '🎯' : '🔒'}</span>
+                  <div><strong>{m.title}</strong><small>{m.hint} · Reward {naira(m.reward)}</small></div>
+                </div>
+              ))}
+              {save.missionIndex >= MISSIONS.length &&
+                <p className="muted">All first-semester missions complete. Free play — build your own story!</p>}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Building interaction */}
+      {building && (
+        <section className="panel" role="dialog" aria-label={building.name}>
+          <button className="panel-close" onClick={() => setBuildingId(null)} aria-label="Close">✕</button>
+          <div className="panel-body">
+            <h2>{building.name}</h2>
+            <p className="muted">{building.blurb}</p>
+            <div className="choices">
+              {buildingChoices(building.id, save).map((choice) => (
+                <button key={choice.label} className="choice" onClick={() => {
+                  if (applyEffect(choice.effect, choice.result) && choice.effect.sleep)
+                    setBuildingId(null);
+                }}>
+                  <strong>{choice.label}</strong><span>{choice.desc}</span>
+                </button>
+              ))}
+            </div>
+            <p className="muted">Balance: {naira(save.money)} · {fmtTime(save.minutes)}</p>
+          </div>
+        </section>
+      )}
+
+      {/* NPC dialogue */}
+      {npc && (
+        <section className="panel dialogue" role="dialog" aria-label={`Talking to ${npc.name}`}>
+          <button className="panel-close" onClick={() => setNpcId(null)} aria-label="Close">✕</button>
+          <div className="panel-body">
+            <h2>{npc.name} <small className="muted">· {npc.role} · Relationship {Math.round(save.relationships[npc.id] ?? 10)}/100</small></h2>
+            <p className="speech">“{npcReply || npc.greeting}”</p>
+            <div className="choices">
+              {npcChoices(npc.id, npc.name, save).map((choice) => (
+                <button key={choice.label} className="choice" onClick={() => {
+                  if (applyEffect(choice.effect)) setNpcReply(choice.result);
+                }}>
+                  <strong>{choice.label}</strong><span>{choice.desc}</span>
+                </button>
+              ))}
+            </div>
+            <button className="btn ghost" onClick={() => setNpcId(null)}>Bye for now 👋</button>
+          </div>
+        </section>
+      )}
+
+      {/* Random event */}
+      {event && (
+        <section className="panel event" role="alertdialog" aria-label={event.title}>
+          <div className="panel-body">
+            <p className="eyebrow">Campus life happens</p>
+            <h2>{event.title}</h2>
+            <p>{event.body}</p>
+            <div className="choices">
+              {event.choices.map((choice) => (
+                <button key={choice.label} className="choice" onClick={() => {
+                  if (applyEffect(choice.effect, choice.result)) setEvent(null);
+                }}>
+                  <strong>{choice.label}</strong><span>{choice.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      <Toasts toasts={toasts} />
+    </div>
+  );
+}
+
+// ── Content: building actions, dialogue, events ──────────────────────────────
+function buildingChoices(id: string, save: SaveState): Choice[] {
+  switch (id) {
+    case 'admin': return [
+      save.flags.registered
+        ? { label: 'Check my records', desc: 'Confirm everything is in order.', effect: { label: 'Admin visit', needs: { comfort: 5 }, minutes: 20 }, result: 'Records complete. You are officially an NSU student 🎓' }
+        : { label: 'Complete admission registration', desc: 'Submit your documents and get your matric number.', effect: { label: 'Registration', flags: { registered: true }, needs: { comfort: 10, social: 5 }, minutes: 60 }, result: 'Registration complete! Matric number secured 🎓' },
+      { label: 'Pay departmental dues — ₦2,500', desc: 'Association dues, handouts and departmental week.', effect: { label: 'Departmental dues', money: -2500, needs: { social: 8 }, minutes: 30 }, result: 'Dues paid. Receipt safely inside your file.' },
+      { label: 'Ask about bursary & scholarships', desc: 'Free money is the best money.', effect: { label: 'Bursary enquiry', academics: 2, minutes: 30 }, result: 'The officer explains the process. Keep your GPA up!' },
+    ];
+    case 'faculty': return [
+      { label: 'Attend lecture (90 mins)', desc: 'Attendance + preparation. The lecturer said “this course is very simple.”', effect: { label: 'Lecture', attendance: 1, academics: 12, needs: { energy: -8, hunger: -6, social: 4 }, minutes: 90 }, result: 'Lecture done. Notes captured, brain loaded 📚' },
+      { label: 'Ask the lecturer a question', desc: 'Bold move. Preparation and confidence up.', effect: { label: 'Asked question', academics: 5, needs: { social: 3 }, minutes: 20 }, result: 'Good question! The lecturer nods approvingly.' },
+      { label: 'Gist outside with coursemates', desc: 'Skip the seriousness, enjoy small.', effect: { label: 'Gist session', academics: -2, needs: { fun: 12, social: 10 }, minutes: 45 }, result: 'Sweet gist. Campus news updated 😂' },
+    ];
+    case 'library': return [
+      { label: 'Study seriously (2 hours)', desc: 'Big preparation boost. Energy and hunger will drop.', effect: { label: 'Library study', academics: 15, flags: { studied: true }, needs: { energy: -10, hunger: -6, comfort: -4 }, minutes: 120 }, result: 'Deep study session complete. First class loading…' },
+      { label: 'Finish your assignment', desc: 'Get it done before the deadline wahala.', effect: { label: 'Assignment', academics: 10, flags: { studied: true }, needs: { energy: -7 }, minutes: 75 }, result: 'Assignment submitted. Peace of mind restored.' },
+      { label: 'Read a novel & relax', desc: 'Fun up, stress down.', effect: { label: 'Leisure reading', needs: { fun: 14, comfort: 8 }, minutes: 60 }, result: 'A good story and quiet AC. Bliss.' },
+    ];
+    case 'hostel': return [
+      { label: 'Sleep till morning 🌙', desc: 'Restore energy, advance to the next day. Allowance may land.', effect: { label: 'Sleep', sleep: true, flags: { visitedHostel: true } }, result: 'You slept well. New day, new hustle ☀️' },
+      { label: 'Take a nap (1 hour)', desc: 'Energy +35.', effect: { label: 'Nap', needs: { energy: 35 }, minutes: 60, flags: { visitedHostel: true } }, result: 'Power nap complete. Battery recharged.' },
+      { label: 'Bathe & freshen up', desc: 'Hygiene and comfort restored.', effect: { label: 'Bath', needs: { hygiene: 60, comfort: 12 }, minutes: 30, flags: { visitedHostel: true } }, result: 'Fresh! Smelling like somebody’s child ✨' },
+      { label: 'Tidy your corner', desc: 'Comfort up, small energy cost. Roommate will be happy.', effect: { label: 'Tidied room', needs: { comfort: 18, energy: -5 }, minutes: 40, flags: { visitedHostel: true }, relationship: { id: 'blessing', delta: 4 } }, result: 'Room looking sharp. Blessing approves.' },
+    ];
+    case 'cafeteria': return [
+      { label: 'Jollof rice & chicken — ₦1,500', desc: 'Party-standard. Hunger +45.', effect: { label: 'Jollof & chicken', money: -1500, flags: { boughtMeal: true }, needs: { hunger: 45, comfort: 10, fun: 6 }, minutes: 40 }, result: 'Smoky jollof! Hunger defeated 🍛' },
+      { label: 'Swallow & egusi — ₦1,200', desc: 'Heavy and satisfying. Hunger +55.', effect: { label: 'Swallow & egusi', money: -1200, flags: { boughtMeal: true }, needs: { hunger: 55, energy: -5 }, minutes: 45 }, result: 'Correct swallow. Sleep is calling small.' },
+      { label: 'Small chops — ₦700', desc: 'Puff-puff, samosa, spring rolls. Hunger +20, fun +8.', effect: { label: 'Small chops', money: -700, needs: { hunger: 20, fun: 8 }, minutes: 20 }, result: 'Small chops, big joy.' },
+      { label: 'Cold drink — ₦500', desc: 'Chilled and refreshing.', effect: { label: 'Cold drink', money: -500, needs: { hunger: 6, fun: 6, comfort: 6 }, minutes: 10 }, result: 'Ice-cold. Campus heat cannot win.' },
+    ];
+    case 'shops': return [
+      { label: 'Buy data bundle 2GB — ₦1,000', desc: 'Adds to your bag. Use it anytime.', effect: { label: 'Data bundle', money: -1000, inventory: { data: 1 }, minutes: 10 }, result: 'Data purchased. Gist continues 📶' },
+      { label: 'Buy meat pie & drink — ₦600', desc: 'Snack for your bag.', effect: { label: 'Meat pie & drink', money: -600, inventory: { snack: 1 }, minutes: 10 }, result: 'Snack secured in your bag.' },
+      { label: 'Buy notebook & pen — ₦800', desc: 'For serious note-taking.', effect: { label: 'Notebook & pen', money: -800, inventory: { notebook: 1 }, minutes: 10 }, result: 'New notebook, new semester energy.' },
+      { label: 'Buy toiletries pack — ₦1,500', desc: 'Soap, cream, toothpaste — the essentials.', effect: { label: 'Toiletries', money: -1500, inventory: { toiletries: 1 }, minutes: 10 }, result: 'Toiletries restocked 🧼' },
+      { label: 'Print lecture notes — ₦500', desc: 'Preparation +3.', effect: { label: 'Printing', money: -500, academics: 3, minutes: 15 }, result: 'Notes printed and stapled. Ready to read.' },
+    ];
+    case 'sports': return [
+      { label: 'Play departmental football', desc: 'Fun and social up, energy down.', effect: { label: 'Football', needs: { fun: 25, social: 12, energy: -20, hunger: -10, hygiene: -12 }, minutes: 90, relationship: { id: 'seun', delta: 6 } }, result: 'What a match! Seun is impressed ⚽' },
+      { label: 'Morning jog round the pitch', desc: 'Fitness and clear head.', effect: { label: 'Jog', needs: { fun: 10, comfort: 10, energy: -10, hygiene: -8 }, minutes: 40 }, result: 'Jog done. Body and mind refreshed.' },
+      { label: 'Watch the match & cheer', desc: 'Fun and social, no sweat.', effect: { label: 'Watched match', needs: { fun: 16, social: 10 }, minutes: 60 }, result: 'GOAL! The whole pitch erupted 🎉' },
+    ];
+    case 'centre': return [
+      { label: 'Hang out & gist', desc: 'Social +20, fun +15.', effect: { label: 'Student Centre hangout', needs: { social: 20, fun: 15 }, minutes: 60 }, result: 'Good people, good gist. Campus feels like home.' },
+      { label: 'Attend association meeting', desc: 'Meet people, learn the ropes.', effect: { label: 'Association meeting', needs: { social: 14 }, academics: 2, minutes: 60, relationship: { id: 'ngozi', delta: 6 } }, result: 'Ngozi introduced you to everyone. Connections!' },
+      { label: 'Volunteer at an event', desc: 'Help out, earn a small stipend.', effect: { label: 'Volunteer stipend', money: 1000, needs: { social: 12, energy: -8 }, minutes: 90 }, result: 'You helped run the event and got ₦1,000 stipend.' },
+    ];
+    case 'gate': return [
+      { label: 'Keke trip to town — ₦800', desc: 'Errands, fresh air, small adventure.', effect: { label: 'Keke to town', money: -800, needs: { fun: 15, comfort: -4, hunger: -5 }, minutes: 90 }, result: 'Town trip done. You returned with stories.' },
+      { label: 'Buy suya outside gate — ₦1,000', desc: 'Spicy, smoky, legendary.', effect: { label: 'Suya', money: -1000, needs: { hunger: 30, fun: 12 }, minutes: 30 }, result: 'That suya pepper? Elite 🌶️' },
+      save.flags.calledHome
+        ? { label: 'Call home again', desc: 'Mummy says focus on your books.', effect: { label: 'Call home', needs: { social: 6, comfort: 6 }, minutes: 20 }, result: '“We are praying for you.” Heart full.' }
+        : { label: 'Call home', desc: 'Hear familiar voices. Something small may drop.', effect: { label: 'Call home — small support', money: 2000, flags: { calledHome: true }, needs: { social: 10, comfort: 12 }, minutes: 20 }, result: 'Mummy sent ₦2,000 “for transport”. God bless mothers 💚' },
+    ];
+    default: return [];
+  }
+}
+
+function npcChoices(id: string, name: string, save: SaveState): Choice[] {
+  const talked = Boolean(save.flags[`talked_${id}`]);
+  const scale = talked ? 0.5 : 1;
+  const rel = (d: number) => Math.round(d * scale);
+  const funny = save.character.personality === 'Funny';
+  return [
+    { label: 'Chat about campus life', desc: `Relationship +${rel(8)}, social up.`,
+      effect: { label: `Chat with ${name}`, relationship: { id, delta: rel(8) }, needs: { social: 10, fun: 5 }, minutes: 20, flags: { [`talked_${id}`]: true } },
+      result: 'Exactly! Na so e be for here. We go survive am together.' },
+    { label: 'Crack a joke', desc: `Relationship +${rel(funny ? 16 : 12)}, fun up.`,
+      effect: { label: `Joke with ${name}`, relationship: { id, delta: rel(funny ? 16 : 12) }, needs: { fun: 12, social: 8 }, minutes: 15, flags: { [`talked_${id}`]: true } },
+      result: '😂😂 Abeg stop, my belle dey pain me from laugh!' },
+    { label: 'Ask for study tips', desc: `Relationship +${rel(5)}, preparation +3.`,
+      effect: { label: `Study tips from ${name}`, relationship: { id, delta: rel(5) }, academics: 3, minutes: 20, flags: { [`talked_${id}`]: true } },
+      result: 'Start early, no cram everything the night before. Trust me.' },
+    { label: 'Lend ₦2,000', desc: 'Help them out. Relationship +15.',
+      effect: { label: `Lent money to ${name}`, money: -2000, relationship: { id, delta: 15 }, needs: { social: 6 }, minutes: 10 },
+      result: 'You be correct person. I go return am, no worry. Thank you!' },
+  ];
+}
+
+function pickEvent(save: SaveState): GameEvent {
+  const pool: GameEvent[] = [
+    { title: '📱 Alert from home!', body: 'Your family sent a little extra support. “Manage am well o.”',
+      choices: [{ label: 'Receive ₦8,000', desc: 'Grateful heart.', effect: { label: 'Support from home', money: 8000, needs: { comfort: 10 } }, result: '₦8,000 received. Family is everything 💚' }] },
+    { title: '💸 Unexpected expense', body: 'Your phone screen cracked on the hostel stairs. The repairer at the gate can fix it today.',
+      choices: [
+        { label: 'Repair it — ₦6,000', desc: 'Painful but necessary.', effect: { label: 'Phone repair', money: -6000, needs: { comfort: -6 } }, result: 'Phone fixed. Handle with care this time.' },
+        { label: 'Manage it for now', desc: 'Save money, lose some fun.', effect: { label: 'Cracked phone', needs: { fun: -12, comfort: -8 } }, result: 'Cracked screen life. You will survive.' },
+      ] },
+    { title: '📝 Surprise test!', body: 'The lecturer walked in with test papers. “This course is very simple,” he smiled.',
+      choices: [
+        { label: 'Face it with confidence', desc: save.academics >= 35 ? 'Your preparation should carry you.' : 'Your preparation is shaky…',
+          effect: save.academics >= 35
+            ? { label: 'Surprise test — nailed it', academics: 6, needs: { comfort: 10, energy: -6 }, minutes: 45 }
+            : { label: 'Surprise test — rough', academics: 2, needs: { comfort: -12, energy: -8 }, minutes: 45 },
+          result: save.academics >= 35 ? 'You smashed it! Preparation pays.' : 'Rough one. Time to visit the library more.' },
+      ] },
+    { title: '🤝 A friend needs help', body: 'A coursemate is stranded without transport fare and asks to borrow ₦1,500.',
+      choices: [
+        { label: 'Lend ₦1,500', desc: 'Be the plug. Social up.', effect: { label: 'Lent transport fare', money: -1500, needs: { social: 10 } }, result: 'They made it home safely. Good karma.' },
+        { label: 'Apologise — funds are tight', desc: 'Honesty first.', effect: { label: 'Could not lend', needs: { comfort: -4 } }, result: 'They understood. Everybody dey manage.' },
+      ] },
+    { title: '🍛 Free food alert!', body: 'A senior in the hostel cooked a big pot of rice and is sharing with freshers.',
+      choices: [{ label: 'Collect your plate', desc: 'Hunger and social up.', effect: { label: 'Free hostel rice', needs: { hunger: 35, social: 12, comfort: 8 } }, result: 'Senior’s rice hits different. Blessed!' }] },
+    { title: '🌧️ Rain don fall!', body: 'Heavy rain caught you between lectures. Campus paths are flooded small.',
+      choices: [
+        { label: 'Wait it out with gist', desc: 'Social and fun up.', effect: { label: 'Rain gist', needs: { social: 12, fun: 8 }, minutes: 40 }, result: 'Rain gist is the best gist.' },
+        { label: 'Run through it', desc: 'Comfort and hygiene down.', effect: { label: 'Ran through rain', needs: { comfort: -14, hygiene: -10, energy: -6 } }, result: 'Soaked but home. Hot bath needed.' },
+      ] },
+  ];
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+// ── Sub-components ───────────────────────────────────────────────────────────
+function Toasts({ toasts }: { toasts: { id: string; text: string }[] }) {
+  return (
+    <div className="toasts" aria-live="polite">
+      {toasts.map((t) => <div className="toast" key={t.id}>{t.text}</div>)}
+    </div>
+  );
+}
+
+function SettingsModal(props: {
+  sound: boolean; setSound: (v: boolean) => void; hasSave: boolean;
+  onReset: () => void; onClose: () => void;
+}) {
+  return (
+    <section className="panel" role="dialog" aria-label="Settings">
+      <button className="panel-close" onClick={props.onClose} aria-label="Close">✕</button>
+      <div className="panel-body">
+        <h2>⚙ Settings</h2>
+        <div className="stack">
+          <button className="btn" onClick={() => props.setSound(!props.sound)}>
+            Sound effects: {props.sound ? 'On 🔊' : 'Off 🔇'}
+          </button>
+          <p className="muted">Controls: WASD / arrow keys to move, tap or click to walk somewhere,
+          E or the Interact button to talk and enter buildings.</p>
+          <p className="muted">Progress autosaves on this device{props.hasSave ? ' — a save exists' : ''}.</p>
+          {props.hasSave && <button className="btn danger" onClick={props.onReset}>Reset saved game</button>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function Swatches(props: {
+  label: string; options: string[]; value: string; onPick: (v: string) => void;
+}) {
+  return (
+    <div className="field">
+      <label>{props.label}</label>
+      <div className="swatches">
+        {props.options.map((o) => (
+          <button key={o} aria-label={`${props.label} ${o}`}
+            className={`swatch ${props.value === o ? 'on' : ''}`}
+            style={{ background: o }} onClick={() => props.onPick(o)} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Creator(props: {
+  draft: Character; setDraft: (c: Character) => void;
+  onBack: () => void; onStart: () => void;
+}) {
+  const { draft, setDraft } = props;
+  const set = (patch: Partial<Character>) => setDraft({ ...draft, ...patch });
+  const valid = draft.firstName.trim().length > 0;
+  const randomise = () => {
+    const pick = <T,>(arr: readonly T[]) => arr[Math.floor(Math.random() * arr.length)];
+    set({
+      skin: pick(SKIN_TONES), hairStyle: pick(HAIR_STYLES), hairColour: pick(HAIR_COLOURS),
+      topColour: pick(TOP_COLOURS), bottomColour: pick(BOTTOM_COLOURS),
+      shoeColour: pick(SHOE_COLOURS), gender: pick(GENDERS),
+    });
+  };
+  return (
+    <main className="creator">
+      <div className="creator-head">
+        <button className="btn ghost" onClick={props.onBack}>← Menu</button>
+        <div>
+          <h2>Create your student</h2>
+          <p className="muted">Admission secured. Now, who are you on campus?</p>
+        </div>
+        <button className="btn" onClick={randomise}>🎲 Random look</button>
+      </div>
+      <div className="creator-grid">
+        <div className="preview-card">
+          <CharacterPreview c={draft} size={190} />
+          <strong>{draft.nickname || draft.firstName || 'Your student'}</strong>
+          <span>{draft.department} · {draft.personality}</span>
+          <span className="muted">Starts with {naira(BACKGROUNDS[draft.background].money)}</span>
+        </div>
+        <div className="creator-form">
+          <div className="form-row">
+            <div className="field"><label>First name *</label>
+              <input value={draft.firstName} placeholder="e.g. Adaeze"
+                onChange={(e) => set({ firstName: e.target.value })} /></div>
+            <div className="field"><label>Last name</label>
+              <input value={draft.lastName} placeholder="e.g. Okafor"
+                onChange={(e) => set({ lastName: e.target.value })} /></div>
+            <div className="field"><label>Nickname</label>
+              <input value={draft.nickname} placeholder="Campus name"
+                onChange={(e) => set({ nickname: e.target.value })} /></div>
+          </div>
+          <div className="field"><label>Gender presentation</label>
+            <div className="chips">{GENDERS.map((g) => (
+              <button key={g} className={`chip ${draft.gender === g ? 'on' : ''}`}
+                onClick={() => set({ gender: g })}>{g}</button>))}
+            </div>
+          </div>
+          <Swatches label="Skin tone" options={SKIN_TONES} value={draft.skin} onPick={(v) => set({ skin: v })} />
+          <div className="field"><label>Hairstyle</label>
+            <div className="chips">{HAIR_STYLES.map((h) => (
+              <button key={h} className={`chip ${draft.hairStyle === h ? 'on' : ''}`}
+                onClick={() => set({ hairStyle: h })}>{h}</button>))}
+            </div>
+          </div>
+          <Swatches label="Hair colour" options={HAIR_COLOURS} value={draft.hairColour} onPick={(v) => set({ hairColour: v })} />
+          <Swatches label="Top colour" options={TOP_COLOURS} value={draft.topColour} onPick={(v) => set({ topColour: v })} />
+          <Swatches label="Bottom colour" options={BOTTOM_COLOURS} value={draft.bottomColour} onPick={(v) => set({ bottomColour: v })} />
+          <Swatches label="Shoe colour" options={SHOE_COLOURS} value={draft.shoeColour} onPick={(v) => set({ shoeColour: v })} />
+          <div className="form-row">
+            <div className="field"><label>Department / course</label>
+              <select value={draft.department} onChange={(e) => set({ department: e.target.value })}>
+                {DEPARTMENTS.map((d) => <option key={d}>{d}</option>)}
+              </select></div>
+            <div className="field"><label>Personality</label>
+              <select value={draft.personality} onChange={(e) => set({ personality: e.target.value })}>
+                {PERSONALITIES.map((p) => <option key={p}>{p}</option>)}
+              </select></div>
+          </div>
+          <div className="field"><label>Starting background</label>
+            <div className="bg-cards">
+              {(Object.keys(BACKGROUNDS) as Character['background'][]).map((key) => (
+                <button key={key} className={`bg-card ${draft.background === key ? 'on' : ''}`}
+                  onClick={() => set({ background: key })}>
+                  <strong>{BACKGROUNDS[key].label}</strong>
+                  <b>{naira(BACKGROUNDS[key].money)}</b>
+                  <span>{BACKGROUNDS[key].blurb}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <button className="btn primary big wide" disabled={!valid} onClick={props.onStart}>
+            {valid ? `Enter Naija State University 🎓` : 'Enter your first name to continue'}
+          </button>
+        </div>
+      </div>
+    </main>
+  );
+}
