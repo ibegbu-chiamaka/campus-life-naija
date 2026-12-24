@@ -27,7 +27,11 @@ export interface Transaction {
   amount: number; // + income, − expense
   day: number;
   time: string;
+  category?: string;
 }
+
+export type AccommodationType = 'university' | 'private-hostel' | 'shared' | 'private-apartment';
+export interface DeliveryJob { targetId: string; targetName: string; pay: number; day: number; deadline: number }
 
 export interface ChatMessage {
   id: string;
@@ -82,6 +86,16 @@ export interface SaveState {
   testHistory: TestRecord[];
   seenQuestions: string[];
   lastTestDay: number;
+  // Phase 8/9
+  allowanceNextDay: number;
+  hustleDay: number;
+  hustleCounts: Record<string, number>;
+  snackStock: number;
+  delivery: DeliveryJob | null;
+  savings: { goal: string; target: number; saved: number };
+  accommodation: { type: AccommodationType; room: string };
+  furniture: string[];
+  roommateTraits: string[];
 }
 
 export const SAVE_KEY = 'campus-life-naija-save-v1';
@@ -234,6 +248,49 @@ export const ITEMS: Record<string, { name: string; icon: string; blurb: string }
   toiletries: { name: 'Toiletries pack', icon: '🧼', blurb: 'Hygiene boost.' },
 };
 
+export const ALLOWANCE = { comfortable: 25000, average: 15000, struggling: 8000 } as const;
+export const ALLOWANCE_EVERY_DAYS = 7;
+
+export const ACCOMMODATIONS: Record<AccommodationType, {
+  name: string; icon: string; fee: number; blurb: string; roommates: string;
+  sleepEnergy: number; comfort: number; hygiene: number; transport: number; eventRate: number;
+}> = {
+  university: { name: 'University Hostel', icon: '🏫', fee: 15000, blurb: 'Budget bed-space, plenty gist, shared bathroom, generator schedule.', roommates: 'Blessing + hostel neighbours', sleepEnergy: 92, comfort: 0, hygiene: 0, transport: 0, eventRate: 1 },
+  'private-hostel': { name: 'Private Hostel', icon: '🏢', fee: 45000, blurb: 'Two in a room, steadier light and water, quieter corridors.', roommates: 'Blessing (2-in-room)', sleepEnergy: 100, comfort: 12, hygiene: 10, transport: 0, eventRate: 0.6 },
+  shared: { name: 'Shared Off-Campus Apartment', icon: '🏠', fee: 60000, blurb: 'Your own kitchen corner and freedom — but daily transport to campus.', roommates: 'Blessing (flatmate)', sleepEnergy: 96, comfort: 16, hygiene: 14, transport: 400, eventRate: 0.8 },
+  'private-apartment': { name: 'Private Apartment', icon: '🌟', fee: 120000, blurb: 'Just you, full comfort, best rest. Big money, big peace.', roommates: 'No roommate', sleepEnergy: 100, comfort: 28, hygiene: 24, transport: 600, eventRate: 0.3 },
+};
+
+export const FURNITURE_ITEMS: Record<string, { name: string; icon: string; price: number; comfort: number; blurb: string }> = {
+  poster: { name: 'Wall poster', icon: '🖼️', price: 2000, comfort: 3, blurb: 'Your corner, your vibe.' },
+  lamp: { name: 'Reading lamp', icon: '💡', price: 3500, comfort: 4, blurb: 'Night reading without wahala.' },
+  rug: { name: 'Soft rug', icon: '🧶', price: 4000, comfort: 4, blurb: 'Warm feet, cosy room.' },
+  curtain: { name: 'Curtains', icon: '🪟', price: 5000, comfort: 5, blurb: 'Privacy and shade.' },
+  chair: { name: 'Study chair', icon: '🪑', price: 9000, comfort: 6, blurb: 'Back pain, cancelled.' },
+  fan: { name: 'Standing fan', icon: '🌀', price: 12000, comfort: 8, blurb: 'Heat cannot win again.' },
+  fridge: { name: 'Mini fridge', icon: '🧊', price: 35000, comfort: 10, blurb: 'Cold drinks and stored food.' },
+};
+
+export function categorize(label: string, amount: number): string {
+  const l = label.toLowerCase();
+  if (l.includes('allowance') || l.includes('support from home') || l.includes('call home')) return 'Allowance';
+  if (l.includes('tutor') || l.includes('freelance') || l.includes('design') || l.includes('delivery') || l.includes('shift') || l.includes('volunteer') || l.includes('snack sales') || l.includes('selling')) return 'Hustle income';
+  if (l.includes('mission') || l.includes('test excellence') || l.includes('reward')) return 'Rewards';
+  if (l.includes('jollof') || l.includes('swallow') || l.includes('chops') || l.includes('drink') || l.includes('suya') || l.includes('meat pie') || l.includes('food')) return 'Food';
+  if (l.includes('keke') || l.includes('transport') || l.includes('fare')) return 'Transport';
+  if (l.includes('data')) return 'Data';
+  if (l.includes('print')) return 'Printing';
+  if (l.includes('accommodation') || l.includes('hostel fee') || l.includes('rent')) return 'Accommodation';
+  if (l.includes('furniture') || l.includes('poster') || l.includes('lamp') || l.includes('rug') || l.includes('curtain') || l.includes('fan') || l.includes('fridge') || l.includes('chair')) return 'Room';
+  if (l.includes('stock')) return 'Business stock';
+  if (l.includes('savings')) return 'Savings';
+  if (l.includes('dues')) return 'Dues';
+  if (l.includes('lent') || l.includes('loan') || l.includes('borrow')) return 'Loans';
+  if (l.includes('repair')) return 'Repairs';
+  if (l.includes('notebook') || l.includes('toiletries')) return 'Supplies';
+  return amount >= 0 ? 'Other income' : 'Other expenses';
+}
+
 export const NEED_LABELS: Record<NeedKey, string> = {
   hunger: 'Hunger', energy: 'Energy', hygiene: 'Hygiene',
   social: 'Social', fun: 'Fun', comfort: 'Comfort',
@@ -277,7 +334,7 @@ export function newSave(character: Character): SaveState {
     missionIndex: 0,
     relationships: Object.fromEntries(NPCS.map((n) => [n.id, 10])),
     inventory: { snack: 1 },
-    transactions: [{ id: 'start', label: 'Allowance from home', amount: money, day: 1, time: '8:00 AM' }],
+    transactions: [{ id: 'start', label: 'Allowance from home', amount: money, day: 1, time: '8:00 AM', category: 'Allowance' }],
     academics: 10,
     attendance: 0,
     courseProgress,
@@ -288,6 +345,15 @@ export function newSave(character: Character): SaveState {
     testHistory: [],
     seenQuestions: [],
     lastTestDay: 0,
+    allowanceNextDay: 1 + ALLOWANCE_EVERY_DAYS,
+    hustleDay: 1,
+    hustleCounts: {},
+    snackStock: 0,
+    delivery: null,
+    savings: { goal: 'New phone 📱', target: 80000, saved: 0 },
+    accommodation: { type: 'university', room: 'Block C · Room 12' },
+    furniture: [],
+    roommateTraits: ['Friendly', 'Social', 'A little untidy'],
   };
 }
 
@@ -316,6 +382,15 @@ export function migrateSave(raw: unknown): SaveState | null {
     testHistory: s.testHistory ?? [],
     seenQuestions: s.seenQuestions ?? [],
     lastTestDay: s.lastTestDay ?? 0,
+    allowanceNextDay: s.allowanceNextDay ?? ((s.day ?? 1) + ALLOWANCE_EVERY_DAYS),
+    hustleDay: s.hustleDay ?? (s.day ?? 1),
+    hustleCounts: s.hustleCounts ?? {},
+    snackStock: s.snackStock ?? 0,
+    delivery: s.delivery ?? null,
+    savings: s.savings ?? base.savings,
+    accommodation: s.accommodation ?? base.accommodation,
+    furniture: s.furniture ?? [],
+    roommateTraits: s.roommateTraits ?? base.roommateTraits,
   };
   return merged;
 }

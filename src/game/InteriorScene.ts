@@ -1,6 +1,6 @@
 import Phaser from 'phaser';
 import { isTypingTarget } from '../lib/keyboard';
-import { BUILDINGS, NPCS, type Character } from './data';
+import { ACCOMMODATIONS, BUILDINGS, NPCS, type AccommodationType, type Character } from './data';
 import { drawPerson, findPath, shade, type NearbyTarget, type SceneBridge } from './CampusScene';
 
 // ── Building interiors ───────────────────────────────────────────────────────
@@ -205,15 +205,20 @@ export class InteriorScene extends Phaser.Scene {
   private moveTimer = 0;
   private walkPhase = 0;
   private roomNpcs: { def: RoomNpc; view: ReturnType<typeof drawPerson> }[] = [];
+  private home?: { type: AccommodationType; room: string; furniture: string[] };
 
   constructor() { super('interior'); }
 
   init(data: { character: Character; buildingId: string; bridge: SceneBridge;
-    startPos?: { gx: number; gy: number } }) {
+    startPos?: { gx: number; gy: number };
+    home?: { type: AccommodationType; room: string; furniture: string[] } }) {
     this.character = data.character;
     this.buildingId = data.buildingId;
     this.bridge = data.bridge;
-    this.room = ROOMS[data.buildingId] ?? ROOMS.hostel;
+    this.home = data.home;
+    this.room = JSON.parse(JSON.stringify(ROOMS[data.buildingId] ?? ROOMS.hostel)) as RoomDef;
+    // re-attach npc defs (JSON clone loses nothing: RoomNpc is plain data)
+    if (data.buildingId === 'hostel' && this.home) this.adaptHostel();
     this.pgx = data.startPos?.gx ?? 8;
     this.pgy = data.startPos?.gy ?? 11.2;
     this.path = [];
@@ -221,11 +226,35 @@ export class InteriorScene extends Phaser.Scene {
     this.lastNearby = '';
   }
 
+  private adaptHostel() {
+    const home = this.home!;
+    const acc = ACCOMMODATIONS[home.type];
+    this.room.posters = [acc.name.toUpperCase(), home.room.toUpperCase(), 'HOME SWEET HOME'];
+    if (home.type === 'private-apartment') {
+      this.room.npcs = [];
+      const guest = this.room.furniture.find((f) => f.label === "Blessing's bed");
+      if (guest) { guest.label = 'Guest bed'; guest.colour = 0x0b7a4b; }
+    }
+    if (home.type === 'university') {
+      this.room.furniture.push(F(6.2, 9.6, 2.2, 3.4, 34, 0xf5b301, 'bed', "Neighbour's bed"));
+    }
+    const spots: Record<string, Furniture> = {
+      poster: F(6, 0.7, 2.4, 0.5, 64, 0xe91e63, 'poster', 'Your poster'),
+      lamp: F(5.4, 3.6, 0.8, 0.8, 52, 0xf5b301, 'lamp', 'Reading lamp'),
+      rug: F(6.4, 6.8, 3.2, 1.8, 5, 0x7d3c98, 'rug', 'Your rug'),
+      curtain: F(10.4, 0.7, 2.6, 0.5, 92, 0x1f6fb2, 'curtain', 'Curtains'),
+      chair: F(6.2, 4.2, 1, 1, 40, 0x8e2f32, 'chair', 'Study chair'),
+      fan: F(12.6, 9.8, 1, 1, 74, 0x9fd4e8, 'fan', 'Standing fan'),
+      fridge: F(4.4, 9.8, 1.4, 1.4, 62, 0xffffff, 'fridge', 'Mini fridge'),
+    };
+    for (const id of home.furniture) if (spots[id]) this.room.furniture.push(spots[id]);
+  }
+
   create() {
     const b = BUILDINGS.find((x) => x.id === this.buildingId);
     this.cameras.main.setBackgroundColor('#2c4a34');
     this.cameras.main.fadeIn(320, 0, 0, 0);
-    this.drawRoom(b?.name ?? 'Interior');
+    this.drawRoom(this.buildingId === 'hostel' && this.home ? `${ACCOMMODATIONS[this.home.type].name} · ${this.home.room}` : (b?.name ?? 'Interior'));
     this.marker = this.add.graphics().setDepth(5);
 
     for (const def of this.room.npcs) {

@@ -84,6 +84,16 @@ the default.
 4. (Optional, for cloud save) Add the two environment variables below in
    **Project → Settings → Environment Variables**, then redeploy.
 
+## Economy & accommodation (Phases 8–9)
+
+Needs show exact percentages in the HUD/Profile. Wallet tracks categorised
+income/expenses, weekly allowance by background, and a savings goal.
+Side hustles (Wallet → Side hustles): tutoring, freelance design, snack
+selling, campus delivery, part-time shifts. Accommodation (Profile or
+Hostel/Admin → Accommodation): four housing types with fees that affect
+sleep/comfort/transport, roommate interactions/events, and furniture you
+can buy and see in your room.
+
 ## Optional: Supabase cloud save
 
 Use a **new Supabase project created just for this game** — don't reuse

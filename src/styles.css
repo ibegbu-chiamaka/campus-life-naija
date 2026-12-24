@@ -151,11 +151,17 @@ p { line-height: 1.55; }
 .hud-card.wallet strong { color: var(--green); font-size: 1.1rem; }
 
 .needs-card {
-  position: absolute; left: 10px; top: 104px; z-index: 10; width: 168px;
+  position: absolute; left: 10px; top: 104px; z-index: 10; width: 196px;
   background: rgba(255,253,245,0.92); border-radius: 16px; padding: 10px 12px;
   box-shadow: 0 8px 22px rgba(8,45,28,0.2); display: grid; gap: 6px;
 }
-.need { display: grid; grid-template-columns: 52px 1fr; align-items: center; gap: 8px; font-size: 0.72rem; font-weight: 700; }
+.need { display: grid; grid-template-columns: 52px 1fr 36px; align-items: center; gap: 7px; font-size: 0.72rem; font-weight: 700; }
+.need.wide { grid-template-columns: 64px 1fr 42px; font-size: 0.85rem; }
+.needs-list { display: grid; gap: 8px; }
+.need-pct { text-align: right; font-variant-numeric: tabular-nums; color: var(--green); }
+.need-pct.mid { color: #b97d00; }
+.need-pct.low { color: #c0392b; }
+.stat-row .plus { color: var(--green-2); } .stat-row .minus { color: var(--orange); }
 .bar { height: 9px; background: #e3ecd9; border-radius: 99px; overflow: hidden; }
 .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--green-2), #3cb371); border-radius: 99px; transition: width 0.4s; }
 .bar i.mid { background: linear-gradient(90deg, #e8a100, var(--gold)); }
@@ -267,8 +273,8 @@ p { line-height: 1.55; }
   .creator-grid { grid-template-columns: 1fr; }
   .preview-card { position: static; }
   .creator-head { flex-wrap: wrap; }
-  .needs-card { top: 96px; width: 128px; padding: 8px 10px; }
-  .need { grid-template-columns: 42px 1fr; font-size: 0.64rem; }
+  .needs-card { top: 96px; width: 164px; padding: 8px 10px; }
+  .need { grid-template-columns: 42px 1fr 32px; font-size: 0.64rem; gap: 5px; }
   .mission-card { top: auto; bottom: calc(150px + env(safe-area-inset-bottom)); width: min(240px, 58vw); padding: 9px 13px; }
   .mission-card span { display: none; }
   .hud-card.identity small:last-child { display: none; }
@@ -281,7 +287,8 @@ p { line-height: 1.55; }
 }
 @media (max-width: 420px) {
   .hud-card.clock { display: none; }
-  .needs-card { display: none; }
+  .needs-card { width: 148px; top: 92px; }
+  .need { grid-template-columns: 38px 1fr 30px; font-size: 0.6rem; }
 }
 
 /* ── Interiors / fade / exit ───────────────────────────────────────────── */

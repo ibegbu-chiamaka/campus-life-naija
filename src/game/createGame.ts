@@ -1,12 +1,13 @@
 import Phaser from 'phaser';
 import { CampusScene, type SceneBridge } from './CampusScene';
 import { InteriorScene } from './InteriorScene';
-import type { Character } from './data';
+import type { AccommodationType, Character } from './data';
+export interface HomeStyle { type: AccommodationType; room: string; furniture: string[] }
 
 export interface GameHandle {
   scene: CampusScene;
   destroy: () => void;
-  enterInterior: (buildingId: string, startPos?: { gx: number; gy: number }) => void;
+  enterInterior: (buildingId: string, startPos?: { gx: number; gy: number }, home?: HomeStyle) => void;
   exitInterior: (outdoorPos: { gx: number; gy: number }) => void;
   goTo: (gx: number, gy: number) => void;
   teleport: (gx: number, gy: number) => void;
@@ -20,6 +21,7 @@ export function createGame(
   startPos: { gx: number; gy: number },
   bridge: SceneBridge,
   startInterior?: { buildingId: string; gx: number; gy: number } | null,
+  home?: HomeStyle,
 ): GameHandle {
   const campus = new CampusScene();
   const interior = new InteriorScene();
@@ -41,7 +43,7 @@ export function createGame(
   game.scene.add('interior', interior, false);
   if (startInterior) {
     game.scene.start('interior', {
-      character, buildingId: startInterior.buildingId, bridge,
+      character, buildingId: startInterior.buildingId, bridge, home,
       startPos: { gx: startInterior.gx, gy: startInterior.gy },
     });
   } else {
@@ -51,9 +53,9 @@ export function createGame(
   return {
     scene: campus,
     destroy: () => game.destroy(true),
-    enterInterior: (buildingId, pos) => {
+    enterInterior: (buildingId, pos, homeStyle) => {
       game.scene.stop('campus');
-      game.scene.start('interior', { character, buildingId, bridge, startPos: pos });
+      game.scene.start('interior', { character, buildingId, bridge, startPos: pos, home: homeStyle ?? home });
     },
     exitInterior: (outdoorPos) => {
       game.scene.stop('interior');

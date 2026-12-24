@@ -7,17 +7,18 @@ import { GROUP_AMBIENT, groupReply, npcReply as npcChatReply } from './game/chat
 import { createGame, type GameHandle } from './game/createGame';
 import type { NearbyTarget } from './game/CampusScene';
 import {
-  BACKGROUNDS, BOTTOM_COLOURS, BUILDINGS, COURSES, CREDIT_UNITS, DEPARTMENTS,
+  ACCOMMODATIONS, ALLOWANCE, ALLOWANCE_EVERY_DAYS, BACKGROUNDS, BOTTOM_COLOURS,
+  BUILDINGS, COURSES, CREDIT_UNITS, DEPARTMENTS, FURNITURE_ITEMS,
   GENDERS, HAIR_COLOURS, HAIR_STYLES, ITEMS, MISSIONS, NEED_LABELS, NPCS,
   PERSONALITIES, SAVE_KEY, SETTINGS_KEY, SHOE_COLOURS, SKIN_TONES, TOP_COLOURS,
-  fmtTime, gpaOf, migrateSave, moodOf, naira, newSave,
-  type Character, type ChatMessage, type NeedKey, type SaveState,
+  categorize, fmtTime, gpaOf, migrateSave, moodOf, naira, newSave,
+  type AccommodationType, type Character, type ChatMessage, type NeedKey, type SaveState,
 } from './game/data';
 import { supabase, supabaseConfigured } from './lib/supabase';
 import { startMusic, stopMusic } from './lib/music';
 
 type Screen = 'menu' | 'intro' | 'create' | 'game';
-type Panel = 'profile' | 'academics' | 'wallet' | 'phone' | 'inventory' | 'map' | 'missions' | null;
+type Panel = 'profile' | 'academics' | 'wallet' | 'phone' | 'inventory' | 'map' | 'missions' | 'hustle' | 'accommodation' | null;
 
 interface Effect {
   money?: number;
@@ -30,6 +31,7 @@ interface Effect {
   minutes?: number;
   sleep?: boolean;
   label: string; // transaction / log label
+  category?: string;
 }
 interface Choice { label: string; desc: string; effect: Effect; result: string; action?: 'lecture' | 'quiz-revision' }
 interface GameEvent { title: string; body: string; choices: Choice[] }
@@ -46,6 +48,15 @@ function pushGroup(s: SaveState, from: string, text: string) {
   s.groupChat = [...(s.groupChat ?? []), {
     id: uid(), from, text, day: s.day, time: fmtTime(s.minutes),
   }].slice(-120);
+}
+
+function addTx(s: SaveState, label: string, amount: number, category?: string) {
+  s.money += amount;
+  s.transactions.unshift({
+    id: uid(), label, amount, day: s.day, time: fmtTime(s.minutes),
+    category: category ?? categorize(label, amount),
+  });
+  s.transactions = s.transactions.slice(0, 120);
 }
 
 function loadStoredSave(): SaveState | null {
@@ -95,7 +106,8 @@ export default function App() {
   const [cloudUser, setCloudUser] = useState<string | null>(null);
   const [interiorId, setInteriorId] = useState<string | null>(null);
   const [fading, setFading] = useState(false);
-  const [quiz, setQuiz] = useState<{ kind: 'impromptu' | 'revision'; questions: QuizQuestion[] } | null>(null);
+  const [quiz, setQuiz] = useState<{ kind: 'impromptu' | 'revision' | 'tutoring'; questions: QuizQuestion[] } | null>(null);
+  const [designTask, setDesignTask] = useState<{ round: number; score: number; brief: string; options: string[]; answer: number } | null>(null);
   const [testPrompt, setTestPrompt] = useState(false);
   const [typing, setTyping] = useState<string | null>(null);
 
@@ -109,7 +121,7 @@ export default function App() {
   panelRef.current = panel;
   saveRef.current = save;
   nearbyRef.current = nearby;
-  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt);
+  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt || designTask);
   modalRef.current = modalOpen;
 
   const toast = useCallback((text: string) => {
@@ -155,28 +167,53 @@ export default function App() {
     if (effect.sleep) {
       s.day += 1;
       s.minutes = 7 * 60;
-      s.needs.energy = 100;
+      const acc = ACCOMMODATIONS[s.accommodation?.type ?? 'university'];
+      const furnitureComfort = (s.furniture ?? []).reduce(
+        (sum, id) => sum + (FURNITURE_ITEMS[id]?.comfort ?? 0), 0);
+      s.needs.energy = acc.sleepEnergy;
       s.needs.hunger = clamp(s.needs.hunger - 15);
-      s.needs.hygiene = clamp(s.needs.hygiene - 10);
-      s.needs.comfort = clamp(s.needs.comfort + 10);
+      s.needs.hygiene = clamp(s.needs.hygiene - 10 + acc.hygiene);
+      s.needs.comfort = clamp(55 + acc.comfort + furnitureComfort);
       for (const k of Object.keys(s.flags)) if (k.startsWith('talked_') || k === 'calledHome') delete s.flags[k];
-      if (Math.random() < 0.45) {
-        const amt = s.character.background === 'comfortable' ? 20000
-          : s.character.background === 'average' ? 10000 : 5000;
-        s.money += amt;
-        s.transactions.unshift({ id: uid(), label: 'Allowance from home', amount: amt, day: s.day, time: fmtTime(s.minutes) });
-        pushNotification(s, '💸', 'Allowance alert', `Allowance from home: +${naira(amt)} landed in your wallet.`);
-        setTimeout(() => toast(`📱 Alert! Allowance from home: +${naira(amt)}`), 600);
+      s.hustleDay = s.day;
+      s.hustleCounts = {};
+      if (acc.transport > 0) {
+        if (s.money >= acc.transport) {
+          addTx(s, 'Daily transport to campus', -acc.transport, 'Transport');
+        } else {
+          s.needs.comfort = clamp(s.needs.comfort - 10);
+          pushNotification(s, '🚌', 'Transport wahala', 'You could not afford transport from off-campus today. Trekking no be small thing.');
+        }
+      }
+      // Scheduled weekly allowance (Phase 8)
+      if (s.day >= (s.allowanceNextDay ?? 8)) {
+        const amt = ALLOWANCE[s.character.background];
+        if (Math.random() < 0.25) {
+          s.allowanceNextDay = s.day + 1;
+          pushNotification(s, '📱', 'Allowance delayed', 'Mummy: “Alert never drop o, manage till tomorrow abeg.” Your allowance now lands tomorrow.');
+          setTimeout(() => setEvent({
+            title: '⏳ Allowance delayed!',
+            body: `Home says the ${naira(amt)} allowance will land tomorrow instead. How will you manage today?`,
+            choices: [
+              { label: 'Borrow ₦3,000 from Blessing', desc: 'Roommate to the rescue. Relationship up.', effect: { label: 'Borrowed from roommate', money: 3000, category: 'Loans', relationship: { id: 'blessing', delta: 6 }, needs: { comfort: 6 } }, result: 'Blessing sent it sharp sharp. Correct roommate 💚' },
+              { label: 'Call home and beg small', desc: 'Something small may drop now.', effect: { label: 'Emergency support from home', money: 2000, category: 'Allowance', needs: { social: 6, comfort: 4 }, minutes: 20 }, result: '₦2,000 emergency support landed. Mothers ehn 💚' },
+              { label: 'Manage am — hustle today', desc: 'No borrowing. Open Wallet → Side hustles and earn.', effect: { label: 'Managed without allowance', needs: { comfort: -4, fun: -4 } }, result: 'You go survive. Time to hustle!' },
+            ],
+          }), 900);
+        } else {
+          s.allowanceNextDay = (s.allowanceNextDay ?? s.day) + ALLOWANCE_EVERY_DAYS;
+          if (s.allowanceNextDay <= s.day) s.allowanceNextDay = s.day + ALLOWANCE_EVERY_DAYS;
+          addTx(s, 'Weekly allowance from home', amt, 'Allowance');
+          pushNotification(s, '💸', 'Allowance alert', `Weekly allowance from home: +${naira(amt)} landed. Next one on Day ${s.allowanceNextDay}.`);
+          setTimeout(() => toast(`📱 Alert! Weekly allowance: +${naira(amt)}`), 600);
+        }
+      }
+      // Roommate event (Phase 9) — not in a private apartment
+      if ((s.accommodation?.type ?? 'university') !== 'private-apartment' && Math.random() < 0.3 * acc.eventRate + 0.12) {
+        setTimeout(() => { if (!modalRef.current) setEvent(pickRoommateEvent()); }, 1600);
       }
     }
-    if (effect.money) {
-      s.money += effect.money;
-      s.transactions.unshift({
-        id: uid(), label: effect.label, amount: effect.money,
-        day: s.day, time: fmtTime(s.minutes),
-      });
-      s.transactions = s.transactions.slice(0, 60);
-    }
+    if (effect.money) addTx(s, effect.label, effect.money, effect.category);
     if (effect.needs) for (const [k, v] of Object.entries(effect.needs))
       s.needs[k as NeedKey] = clamp(s.needs[k as NeedKey] + (v ?? 0));
     if (effect.academics) {
@@ -198,8 +235,7 @@ export default function App() {
     // Mission chain
     while (s.missionIndex < MISSIONS.length && missionMet(s, MISSIONS[s.missionIndex].id)) {
       const m = MISSIONS[s.missionIndex];
-      s.money += m.reward;
-      s.transactions.unshift({ id: uid(), label: `Mission reward: ${m.title}`, amount: m.reward, day: s.day, time: fmtTime(s.minutes) });
+      addTx(s, `Mission reward: ${m.title}`, m.reward, 'Rewards');
       pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)} added to your wallet.`);
       s.missionIndex += 1;
       const next = MISSIONS[s.missionIndex];
@@ -212,6 +248,16 @@ export default function App() {
     beep();
     return true;
   }, [toast, beep]);
+
+  const mutate = useCallback((fn: (s: SaveState) => void) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const s: SaveState = JSON.parse(JSON.stringify(cur));
+    fn(s);
+    s.savedAt = new Date().toISOString();
+    saveRef.current = s;
+    setSave(s);
+  }, []);
 
   // ── Persistence ───────────────────────────────────────────────────────────
   useEffect(() => {
@@ -267,7 +313,11 @@ export default function App() {
     if (!cur || fading) return;
     setFading(true);
     setTimeout(() => {
-      gameRef.current?.enterInterior(id);
+      gameRef.current?.enterInterior(id, undefined, {
+        type: cur.accommodation?.type ?? 'university',
+        room: cur.accommodation?.room ?? 'Block C · Room 12',
+        furniture: cur.furniture ?? [],
+      });
       setInteriorId(id);
       setNearby(null);
       const s: SaveState = JSON.parse(JSON.stringify(saveRef.current ?? cur));
@@ -277,9 +327,22 @@ export default function App() {
       setSave(s);
       setFading(false);
       const b = BUILDINGS.find((x) => x.id === id);
-      toast(`🚪 You entered ${b?.name ?? 'the building'}. Walk around — press E at the ${'highlighted spots'} or head to the exit door.`);
+      toast(`🚪 You entered ${b?.name ?? 'the building'}. Walk around — press E at the highlighted spots or head to the exit door.`);
+      const now = saveRef.current;
+      if (now?.delivery && now.delivery.targetId === id) {
+        const job = now.delivery;
+        const late = now.day > job.day || (now.day === job.day && now.minutes > job.deadline);
+        const pay = late ? Math.round(job.pay / 2) : job.pay;
+        mutate((sv) => {
+          sv.delivery = null;
+          addTx(sv, `Campus delivery to ${job.targetName}${late ? ' (late)' : ''}`, pay, 'Hustle income');
+          sv.needs.energy = clamp(sv.needs.energy - 8);
+          pushNotification(sv, '🛵', 'Delivery complete', `Delivered to ${job.targetName}. +${naira(pay)}${late ? ' (halved — you were late)' : ''}.`);
+        });
+        setTimeout(() => toast(`🛵 Delivery complete! +${naira(pay)}${late ? ' (late — pay halved)' : ''}`), 500);
+      }
     }, 380);
-  }, [fading, toast]);
+  }, [fading, toast, mutate]);
 
   const exitBuilding = useCallback(() => {
     const cur = saveRef.current;
@@ -330,7 +393,11 @@ export default function App() {
         if (Math.abs(cur.pos.gx - gx) < 0.05 && Math.abs(cur.pos.gy - gy) < 0.05) return;
         setSave({ ...cur, pos: { gx, gy } });
       },
-    }, save.interior);
+    }, save.interior, {
+      type: save.accommodation?.type ?? 'university',
+      room: save.accommodation?.room ?? 'Block C · Room 12',
+      furniture: save.furniture ?? [],
+    });
     return () => { gameRef.current?.destroy(); gameRef.current = null; };
     // Mount once per game session; character/pos changes are handled in-world.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -353,12 +420,16 @@ export default function App() {
       s.needs.fun = clamp(s.needs.fun - 0.08);
       s.needs.comfort = clamp(s.needs.comfort - 0.05);
       if (s.minutes >= 1440) { s.minutes -= 1440; s.day += 1; }
+      if (s.delivery && (s.day > s.delivery.day || (s.day === s.delivery.day && s.minutes > s.delivery.deadline + 240))) {
+        pushNotification(s, '🛵', 'Delivery cancelled', `You missed the delivery to ${s.delivery.targetName} by too long. The customer cancelled.`);
+        s.delivery = null;
+      }
       for (const k of Object.keys(s.needs) as NeedKey[]) {
         const flag = `lowneed_${k}_${s.day}`;
         if (s.needs[k] < 25 && !s.flags[flag]) {
           s.flags[flag] = true;
           pushNotification(s, '⚠️', `${k[0].toUpperCase() + k.slice(1)} is low`,
-            `Your ${k} is at ${Math.round(s.needs[k])}/100. Take care of yourself, abeg.`);
+            `Your ${k} is at ${Math.round(s.needs[k])}%. Take care of yourself, abeg.`);
         }
       }
       saveRef.current = s;
@@ -505,13 +576,19 @@ export default function App() {
     setTestPrompt(true);
   }, []);
 
-  const startQuiz = (kind: 'impromptu' | 'revision') => {
+  const startQuiz = (kind: 'impromptu' | 'revision' | 'tutoring') => {
     const cur = saveRef.current;
     if (!cur) return;
     setTestPrompt(false);
     setBuildingId(null);
     setPanel(null);
-    setQuiz({ kind, questions: pickQuestions(cur.character.department, cur.seenQuestions ?? [], 5) });
+    if (kind === 'tutoring') {
+      const others = DEPARTMENTS.filter((d) => d !== cur.character.department);
+      const dept = others[Math.floor(Math.random() * others.length)];
+      setQuiz({ kind, questions: pickQuestions(dept, [], 3) });
+    } else {
+      setQuiz({ kind, questions: pickQuestions(cur.character.department, cur.seenQuestions ?? [], 5) });
+    }
   };
 
   const dodgeTest = () => {
@@ -537,6 +614,20 @@ export default function App() {
     if (!cur) return;
     const s: SaveState = JSON.parse(JSON.stringify(cur));
     const pct = result.total ? result.score / result.total : 0;
+    if (kind === 'tutoring') {
+      const pay = result.score * 1200;
+      if (pay > 0) addTx(s, `Tutoring session (${result.score}/${result.total} correct)`, pay, 'Hustle income');
+      s.needs.energy = clamp(s.needs.energy - 10);
+      s.needs.social = clamp(s.needs.social + 6);
+      s.minutes += 60;
+      s.academics = clamp(s.academics + 2);
+      pushNotification(s, '🧑‍🏫', 'Tutoring done', `Your student scored ${result.score}/${result.total} with your help. Earned ${naira(pay)}.`);
+      saveRef.current = s;
+      setSave(s);
+      toast(pay > 0 ? `🧑‍🏫 Tutoring paid ${naira(pay)}!` : '🧑‍🏫 Tough session — no pay this time. Revise and retry.');
+      beep();
+      return;
+    }
     const grade = pct >= 0.7 ? 'A' : pct >= 0.6 ? 'B' : pct >= 0.5 ? 'C' : pct >= 0.45 ? 'D' : pct >= 0.4 ? 'E' : 'F';
     const course = result.answers[0]?.q.course ?? 'GST 101';
     s.academics = clamp(s.academics + Math.round(pct * 14) - (pct < 0.4 ? 2 : 0));
@@ -553,10 +644,7 @@ export default function App() {
     }].slice(-20);
     s.seenQuestions = [...new Set([...(s.seenQuestions ?? []),
       ...result.answers.map((a) => a.q.id)])].slice(-200);
-    if (pct >= 0.8) {
-      s.money += 2000;
-      s.transactions.unshift({ id: uid(), label: 'Test excellence reward', amount: 2000, day: s.day, time: fmtTime(s.minutes) });
-    }
+    if (pct >= 0.8) addTx(s, 'Test excellence reward', 2000, 'Rewards');
     pushNotification(s, '📝', `${kind === 'impromptu' ? 'Impromptu test' : 'Revision quiz'} result`,
       `You scored ${result.score}/${result.total} (Grade ${grade}) in ${course}.${pct >= 0.8 ? ' ₦2,000 excellence reward added!' : ''}`);
     if (kind === 'impromptu')
@@ -566,8 +654,7 @@ export default function App() {
     // mission check (test prep mission)
     while (s.missionIndex < MISSIONS.length && missionMet(s, MISSIONS[s.missionIndex].id)) {
       const m = MISSIONS[s.missionIndex];
-      s.money += m.reward;
-      s.transactions.unshift({ id: uid(), label: `Mission reward: ${m.title}`, amount: m.reward, day: s.day, time: fmtTime(s.minutes) });
+      addTx(s, `Mission reward: ${m.title}`, m.reward, 'Rewards');
       pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)}.`);
       s.missionIndex += 1;
     }
@@ -589,6 +676,206 @@ export default function App() {
         }
       }
     }
+  };
+
+
+  // ── Phase 8: side hustles ─────────────────────────────────────────────────
+  const hustleCount = (id: string) => {
+    const cur = saveRef.current;
+    if (!cur || cur.hustleDay !== cur.day) return 0;
+    return cur.hustleCounts?.[id] ?? 0;
+  };
+  const bumpHustle = (sv: SaveState, id: string) => {
+    if (sv.hustleDay !== sv.day) { sv.hustleDay = sv.day; sv.hustleCounts = {}; }
+    sv.hustleCounts = { ...sv.hustleCounts, [id]: (sv.hustleCounts[id] ?? 0) + 1 };
+  };
+  const hustleGate = (id: string, limit: number, energy: number): boolean => {
+    const cur = saveRef.current;
+    if (!cur) return false;
+    if (hustleCount(id) >= limit) { toast('You have done this hustle enough for today. Rest small, come back tomorrow.'); return false; }
+    if (cur.needs.energy < energy) { toast(`Too tired — energy is ${Math.round(cur.needs.energy)}%. Eat or rest first.`); return false; }
+    return true;
+  };
+
+  const startTutoring = () => {
+    if (!hustleGate('tutoring', 2, 15)) return;
+    mutate((sv) => bumpHustle(sv, 'tutoring'));
+    startQuiz('tutoring');
+  };
+
+  const DESIGN_BRIEFS = [
+    { brief: 'A bakery flyer that must feel warm and tasty', options: ['Cream + orange + brown', 'Neon green + black', 'Grey + navy + white'], answer: 0 },
+    { brief: 'A tech startup logo that must feel trustworthy', options: ['Pink + yellow polka dots', 'Blue + white, clean lines', 'Brown + beige vintage'], answer: 1 },
+    { brief: 'A party poster that must pop at night', options: ['Pale beige, tiny text', 'White on light grey', 'Purple + gold, bold type'], answer: 2 },
+    { brief: 'A clinic banner that must feel calm and clean', options: ['Red + black, sharp angles', 'Soft teal + white', 'Orange + purple clash'], answer: 1 },
+    { brief: 'A football viewing centre banner, full energy', options: ['Green + gold, big bold letters', 'Pastel pink, thin font', 'Plain white, no text'], answer: 0 },
+    { brief: 'A luxury perfume ad, premium feel', options: ['Bright red + yellow', 'Black + gold, lots of space', 'Green + brown stripes'], answer: 1 },
+  ];
+  const startDesign = () => {
+    if (!hustleGate('freelance', 2, 12)) return;
+    mutate((sv) => bumpHustle(sv, 'freelance'));
+    const b = DESIGN_BRIEFS[Math.floor(Math.random() * DESIGN_BRIEFS.length)];
+    setDesignTask({ round: 1, score: 0, ...b });
+  };
+  const answerDesign = (i: number) => {
+    if (!designTask) return;
+    const score = designTask.score + (i === designTask.answer ? 1 : 0);
+    if (designTask.round >= 3) {
+      setDesignTask(null);
+      const pay = score * 1500;
+      mutate((sv) => {
+        if (pay > 0) addTx(sv, `Freelance design gig (${score}/3 briefs)`, pay, 'Hustle income');
+        sv.needs.energy = clamp(sv.needs.energy - 12);
+        sv.needs.fun = clamp(sv.needs.fun + 6);
+        sv.minutes += 90;
+        pushNotification(sv, '🎨', 'Design gig done', `Client approved ${score}/3 designs. Earned ${naira(pay)}.`);
+      });
+      toast(pay > 0 ? `🎨 Client paid ${naira(pay)}!` : '🎨 Client no gree. No pay — try another brief tomorrow.');
+      beep();
+    } else {
+      const b = DESIGN_BRIEFS[Math.floor(Math.random() * DESIGN_BRIEFS.length)];
+      setDesignTask({ round: designTask.round + 1, score, ...b });
+    }
+  };
+
+  const buySnackStock = () => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    if (cur.money < 4000) { toast(`You need ${naira(4000)} for 10 snack packs — you have ${naira(cur.money)}.`); return; }
+    mutate((sv) => {
+      addTx(sv, 'Snack stock (10 packs)', -4000, 'Business stock');
+      sv.snackStock = (sv.snackStock ?? 0) + 10;
+      sv.minutes += 20;
+    });
+    toast('📦 Bought 10 snack packs at ₦400 each. Sell at ₦700 for profit!');
+  };
+  const sellSnacks = () => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    if ((cur.snackStock ?? 0) <= 0) { toast('No snack stock. Buy stock first at the Market / Hustle panel.'); return; }
+    if (!hustleGate('snacks', 1, 8)) return;
+    const demand = 3 + Math.floor(Math.random() * 8); // 3–10 buyers
+    const sold = Math.min(cur.snackStock, demand);
+    const revenue = sold * 700;
+    mutate((sv) => {
+      bumpHustle(sv, 'snacks');
+      sv.snackStock -= sold;
+      addTx(sv, `Snack sales (${sold} packs)`, revenue, 'Hustle income');
+      sv.needs.energy = clamp(sv.needs.energy - 8);
+      sv.needs.social = clamp(sv.needs.social + 8);
+      sv.minutes += 60;
+      pushNotification(sv, '🍪', 'Snack sales', `Sold ${sold} packs for ${naira(revenue)}. ${sv.snackStock} left in stock.`);
+    });
+    toast(`🍪 Sold ${sold} packs — +${naira(revenue)}!`);
+    beep();
+  };
+
+  const acceptDelivery = () => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    if (cur.delivery) { toast(`You already have a delivery to ${cur.delivery.targetName}. Finish that one first.`); return; }
+    if (!hustleGate('delivery', 3, 10)) return;
+    const targets = BUILDINGS.filter((b) => b.id !== interiorId);
+    const t = targets[Math.floor(Math.random() * targets.length)];
+    const pay = 2500 + Math.floor(Math.random() * 4) * 500;
+    mutate((sv) => {
+      bumpHustle(sv, 'delivery');
+      sv.delivery = { targetId: t.id, targetName: t.name, pay, day: sv.day, deadline: sv.minutes + 180 };
+      pushNotification(sv, '🛵', 'Delivery job accepted', `Deliver a parcel to ${t.name} by ${fmtTime(sv.minutes + 180)} for ${naira(pay)}. Enter the building to deliver.`);
+    });
+    setPanel(null);
+    toast(`🛵 Deliver to ${t.name} by ${fmtTime(cur.minutes + 180)} — enter the building to complete. Pay: ${naira(pay)}`);
+  };
+
+  const workShift = () => {
+    if (!hustleGate('shift', 1, 20)) return;
+    const places = ['Cafeteria assistant shift', 'Library assistant shift', 'Student Centre event shift'];
+    const place = places[Math.floor(Math.random() * places.length)];
+    const bonus = Math.random() < 0.3 ? 1000 : 0;
+    mutate((sv) => {
+      bumpHustle(sv, 'shift');
+      addTx(sv, place + (bonus ? ' + tip' : ''), 3500 + bonus, 'Hustle income');
+      sv.needs.energy = clamp(sv.needs.energy - 20);
+      sv.needs.hunger = clamp(sv.needs.hunger - 10);
+      sv.needs.social = clamp(sv.needs.social + 8);
+      sv.minutes += 180;
+      pushNotification(sv, '🧑‍🍳', 'Shift complete', `${place} done. Earned ${naira(3500 + bonus)}${bonus ? ' (including a tip!)' : ''}.`);
+    });
+    toast(`🧑‍🍳 Shift done — +${naira(3500 + bonus)}${bonus ? ' with tip!' : ''}`);
+    beep();
+  };
+
+  // ── Phase 9: accommodation, furniture, roommate ───────────────────────────
+  const switchAccommodation = (type: AccommodationType) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const acc = ACCOMMODATIONS[type];
+    if (cur.accommodation?.type === type) { toast('You already live here.'); return; }
+    if (cur.money < acc.fee) {
+      toast(`You need ${naira(acc.fee)} for ${acc.name} — you have ${naira(cur.money)}. Hustle and save first!`);
+      return;
+    }
+    if (!window.confirm(`Move to ${acc.name} for ${naira(acc.fee)} (semester fee)? Your current room will be released.`)) return;
+    const room = type === 'university' ? `Block ${'ABCD'[Math.floor(Math.random() * 4)]} · Room ${4 + Math.floor(Math.random() * 30)}`
+      : type === 'private-hostel' ? `Harmony Hostel · Room ${1 + Math.floor(Math.random() * 40)}`
+      : type === 'shared' ? `${1 + Math.floor(Math.random() * 20)} College Road · Flat ${1 + Math.floor(Math.random() * 8)}`
+      : `${1 + Math.floor(Math.random() * 20)} University Avenue · Studio ${1 + Math.floor(Math.random() * 12)}`;
+    mutate((sv) => {
+      addTx(sv, `Accommodation fee — ${acc.name}`, -acc.fee, 'Accommodation');
+      sv.accommodation = { type, room };
+      sv.needs.comfort = clamp(55 + acc.comfort);
+      sv.needs.hygiene = clamp(sv.needs.hygiene + acc.hygiene);
+      sv.flags.visitedHostel = true;
+      pushNotification(sv, '🏠', 'New accommodation', `You moved into ${acc.name} (${room}). ${acc.roommates}.`);
+      if (type !== 'private-apartment')
+        sv.chats = { ...sv.chats, blessing: [...(sv.chats.blessing ?? []),
+          { id: uid(), from: 'blessing', text: `New room, new chapter! ${room} go sweet us die 😄`, day: sv.day, time: fmtTime(sv.minutes) }].slice(-80) };
+    });
+    toast(`🏠 Welcome to ${acc.name} — ${room}! Enter the Hostel building to see your room.`);
+    beep();
+  };
+
+  const buyFurniture = (id: string) => {
+    const cur = saveRef.current;
+    const item = FURNITURE_ITEMS[id];
+    if (!cur || !item) return;
+    if ((cur.furniture ?? []).includes(id)) {
+      // sell back at half price
+      if (!window.confirm(`Sell your ${item.name} for ${naira(item.price / 2)}?`)) return;
+      mutate((sv) => {
+        sv.furniture = sv.furniture.filter((f) => f !== id);
+        addTx(sv, `Sold ${item.name}`, Math.round(item.price / 2), 'Room');
+        sv.needs.comfort = clamp(sv.needs.comfort - item.comfort);
+      });
+      toast(`Sold ${item.name}.`);
+      return;
+    }
+    if (cur.money < item.price) { toast(`You need ${naira(item.price)} — you have ${naira(cur.money)}.`); return; }
+    mutate((sv) => {
+      addTx(sv, `Furniture — ${item.name}`, -item.price, 'Room');
+      sv.furniture = [...(sv.furniture ?? []), id];
+      sv.needs.comfort = clamp(sv.needs.comfort + item.comfort);
+      pushNotification(sv, item.icon, 'Room upgraded', `${item.name} added to your room. Comfort +${item.comfort}. Enter your hostel to see it.`);
+    });
+    toast(`${item.icon} ${item.name} added to your room!`);
+    beep();
+  };
+
+  const savingsMove = (amount: number) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    if (amount > 0 && cur.money < amount) { toast(`You only have ${naira(cur.money)} in your wallet.`); return; }
+    if (amount < 0 && cur.savings.saved < -amount) { toast('You do not have that much saved yet.'); return; }
+    mutate((sv) => {
+      if (amount > 0) {
+        addTx(sv, `Savings — ${sv.savings.goal}`, -amount, 'Savings');
+        sv.savings = { ...sv.savings, saved: sv.savings.saved + amount };
+      } else {
+        addTx(sv, `Savings withdrawal — ${sv.savings.goal}`, -amount, 'Savings');
+        sv.savings = { ...sv.savings, saved: sv.savings.saved + amount };
+      }
+    });
+    toast(amount > 0 ? `🐷 Saved ${naira(amount)} toward your goal.` : `Withdrew ${naira(-amount)} from savings.`);
   };
 
   // ── Phone chat ────────────────────────────────────────────────────────────
@@ -821,17 +1108,28 @@ export default function App() {
       </header>
 
       <aside className="needs-card" aria-label="Student needs">
-        {(Object.keys(NEED_LABELS) as NeedKey[]).map((k) => (
-          <div className="need" key={k}>
-            <span>{NEED_LABELS[k]}</span>
-            <div className="bar"><i style={{ width: `${save.needs[k]}%` }}
-              className={save.needs[k] < 30 ? 'low' : save.needs[k] < 55 ? 'mid' : ''} /></div>
-          </div>
-        ))}
+        {(Object.keys(NEED_LABELS) as NeedKey[]).map((k) => {
+          const pct = Math.round(save.needs[k]);
+          return (
+            <div className="need" key={k}>
+              <span>{NEED_LABELS[k]}</span>
+              <div className="bar" role="progressbar" aria-label={`${NEED_LABELS[k]} ${pct} percent`}
+                aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                <i style={{ width: `${pct}%` }}
+                  className={pct < 30 ? 'low' : pct < 55 ? 'mid' : ''} />
+              </div>
+              <b className={`need-pct ${pct < 30 ? 'low' : pct < 55 ? 'mid' : ''}`}>{pct}%</b>
+            </div>
+          );
+        })}
       </aside>
 
-      <button className="mission-card" onClick={() => setPanel('missions')}>
-        {mission ? (<>
+      <button className="mission-card" onClick={() => setPanel(save.delivery ? 'hustle' : 'missions')}>
+        {save.delivery ? (<>
+          <small>🛵 Delivery job · {naira(save.delivery.pay)}</small>
+          <strong>Deliver to {save.delivery.targetName}</strong>
+          <span>Enter the building before {fmtTime(save.delivery.deadline)} (Day {save.delivery.day}) to get paid.</span>
+        </>) : mission ? (<>
           <small>🎯 Current mission</small>
           <strong>{mission.title}</strong>
           <span>{mission.hint}</span>
@@ -890,7 +1188,28 @@ export default function App() {
                   <li><b>Level</b>100 Level · First Semester · Day {save.day}</li>
                   <li><b>Mood</b>{mood.label}</li>
                   <li><b>Wallet</b>{naira(save.money)}</li>
+                  <li><b>Accommodation</b>{ACCOMMODATIONS[save.accommodation?.type ?? 'university'].name} · {save.accommodation?.room}</li>
                 </ul>
+              </div>
+              <h3>Your needs</h3>
+              <div className="needs-list">
+                {(Object.keys(NEED_LABELS) as NeedKey[]).map((k) => {
+                  const pct = Math.round(save.needs[k]);
+                  return (
+                    <div className="need wide" key={k}>
+                      <span>{NEED_LABELS[k]}</span>
+                      <div className="bar" role="progressbar" aria-label={`${NEED_LABELS[k]} ${pct} percent`}
+                        aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+                        <i style={{ width: `${pct}%` }} className={pct < 30 ? 'low' : pct < 55 ? 'mid' : ''} />
+                      </div>
+                      <b className={`need-pct ${pct < 30 ? 'low' : pct < 55 ? 'mid' : ''}`}>{pct}%</b>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="row gap wrap">
+                <button className="btn" onClick={() => setPanel('accommodation')}>🏠 Accommodation & room</button>
+                <button className="btn" onClick={() => setPanel('hustle')}>💼 Side hustles</button>
               </div>
               <h3>Cloud save (optional)</h3>
               {supabaseConfigured ? (
@@ -962,14 +1281,62 @@ export default function App() {
             </div>
           )}
 
-          {panel === 'wallet' && (
+          {panel === 'wallet' && (() => {
+            const income = save.transactions.filter((t) => t.amount > 0).reduce((a, t) => a + t.amount, 0);
+            const expenses = save.transactions.filter((t) => t.amount < 0).reduce((a, t) => a - t.amount, 0);
+            const byCat = new Map<string, number>();
+            for (const t of save.transactions) {
+              const cat = t.category ?? categorize(t.label, t.amount);
+              byCat.set(cat, (byCat.get(cat) ?? 0) + t.amount);
+            }
+            const cats = [...byCat.entries()].sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+            const goalPct = Math.min(100, Math.round((save.savings.saved / save.savings.target) * 100));
+            return (
             <div className="panel-body">
               <h2>👛 Wallet</h2>
               <p className="balance">{naira(save.money)}</p>
+              <div className="stat-row">
+                <div><strong className="plus">+{naira(income)}</strong><small>Total income</small></div>
+                <div><strong className="minus">−{naira(expenses)}</strong><small>Total expenses</small></div>
+                <div><strong>Day {save.allowanceNextDay}</strong><small>Next allowance ({naira(ALLOWANCE[c.background])})</small></div>
+              </div>
+              <div className="row gap wrap">
+                <button className="btn primary" onClick={() => setPanel('hustle')}>💼 Side hustles — earn money</button>
+                <button className="btn" onClick={() => setPanel('accommodation')}>🏠 Accommodation</button>
+              </div>
+              <h3>🐷 Savings goal: {save.savings.goal}</h3>
+              <div className="course">
+                <div><strong>{naira(save.savings.saved)} of {naira(save.savings.target)}</strong>
+                <span>{goalPct}% saved{goalPct >= 100 ? ' — goal reached! 🎉' : ''}</span></div>
+                <div className="bar wide"><i style={{ width: `${goalPct}%` }} /></div>
+                <b>{goalPct}%</b>
+              </div>
+              <div className="row gap wrap">
+                <select aria-label="Savings goal" value={save.savings.goal}
+                  onChange={(e) => {
+                    const goals: Record<string, number> = { 'New phone 📱': 80000, 'Laptop 💻': 250000, 'Next semester rent 🏠': 120000, 'Flex fund 🎉': 50000 };
+                    const goal = e.target.value;
+                    mutate((sv) => { sv.savings = { ...sv.savings, goal, target: goals[goal] ?? 80000 }; });
+                  }}>
+                  {['New phone 📱', 'Laptop 💻', 'Next semester rent 🏠', 'Flex fund 🎉'].map((g) => <option key={g}>{g}</option>)}
+                </select>
+                <button className="btn small" onClick={() => savingsMove(1000)}>Save ₦1,000</button>
+                <button className="btn small" onClick={() => savingsMove(5000)}>Save ₦5,000</button>
+                <button className="btn small ghost" onClick={() => savingsMove(-1000)}>Withdraw ₦1,000</button>
+              </div>
+              <h3>Where money goes</h3>
+              {cats.map(([cat, amt]) => (
+                <div className="tx" key={cat}>
+                  <div><strong>{cat}</strong></div>
+                  <b className={amt >= 0 ? 'plus' : 'minus'}>{amt >= 0 ? '+' : '−'}{naira(amt)}</b>
+                </div>
+              ))}
+              <h3>Transactions</h3>
               <div className="tx-list">
                 {save.transactions.map((t) => (
                   <div className="tx" key={t.id}>
-                    <div><strong>{t.label}</strong><small>Day {t.day} · {t.time}</small></div>
+                    <div><strong>{t.label}</strong>
+                      <small>Day {t.day} · {t.time} · {t.category ?? categorize(t.label, t.amount)}</small></div>
                     <b className={t.amount >= 0 ? 'plus' : 'minus'}>
                       {t.amount >= 0 ? '+' : '−'}{naira(t.amount)}
                     </b>
@@ -977,7 +1344,113 @@ export default function App() {
                 ))}
               </div>
             </div>
+            );
+          })()}
+
+          {panel === 'hustle' && (
+            <div className="panel-body">
+              <h2>💼 Side Hustles</h2>
+              <p className="muted">Balance {naira(save.money)} · Energy {Math.round(save.needs.energy)}% ·
+              Snack stock: {save.snackStock ?? 0} packs · Next allowance Day {save.allowanceNextDay} ({naira(ALLOWANCE[c.background])})</p>
+              {save.delivery && (
+                <p className="speech">🛵 Active delivery: take the parcel to <strong>{save.delivery.targetName}</strong> and
+                enter the building before {fmtTime(save.delivery.deadline)} today to earn {naira(save.delivery.pay)}.</p>
+              )}
+              <div className="choices">
+                <button className="choice" onClick={startTutoring}>
+                  <strong>🧑‍🏫 Tutoring — Library</strong>
+                  <span>Teach a student: 3 questions from another department, ₦1,200 per correct answer. 1 hour, energy −10. Max 2/day ({hustleCount('tutoring')}/2 done).</span>
+                </button>
+                <button className="choice" onClick={startDesign}>
+                  <strong>🎨 Freelance design — Cyber Café</strong>
+                  <span>3 client briefs, pick the right look each time. ₦1,500 per approved design. 90 mins, energy −12. Max 2/day ({hustleCount('freelance')}/2 done).</span>
+                </button>
+                <button className="choice" onClick={buySnackStock}>
+                  <strong>📦 Buy snack stock — Market</strong>
+                  <span>10 packs for ₦4,000 (₦400 each). Sell at ₦700 for profit. You have {save.snackStock ?? 0} packs.</span>
+                </button>
+                <button className="choice" onClick={sellSnacks}>
+                  <strong>🍪 Sell snacks — Student Centre</strong>
+                  <span>Demand varies daily (3–10 buyers). 1 hour, energy −8. Once/day ({hustleCount('snacks')}/1 done).</span>
+                </button>
+                <button className="choice" onClick={acceptDelivery}>
+                  <strong>🛵 Campus delivery</strong>
+                  <span>Collect a parcel and deliver it to a building within 3 game hours. Pay ₦2,500–₦4,000. Max 3/day ({hustleCount('delivery')}/3 done).</span>
+                </button>
+                <button className="choice" onClick={workShift}>
+                  <strong>🧑‍🍳 Part-time shift</strong>
+                  <span>Cafeteria / library / events shift, 3 hours, energy −20. Pay ₦3,500 (+ possible ₦1,000 tip). Once/day ({hustleCount('shift')}/1 done).</span>
+                </button>
+              </div>
+              <p className="muted">Hustles also live where they belong: tutoring at the Library, design at the Shops cyber corner, snacks at the Market & Student Centre.</p>
+            </div>
           )}
+
+          {panel === 'accommodation' && (() => {
+            const curType = save.accommodation?.type ?? 'university';
+            const cur = ACCOMMODATIONS[curType];
+            const hasRoommate = curType !== 'private-apartment';
+            return (
+            <div className="panel-body">
+              <h2>🏠 Accommodation</h2>
+              <p className="speech">{cur.icon} You live in <strong>{cur.name}</strong> — {save.accommodation?.room}.<br />
+              <span className="muted">{cur.roommates} · Sleep restores energy to {cur.sleepEnergy}% ·
+              Comfort bonus +{cur.comfort}{cur.transport ? ` · Transport ${naira(cur.transport)}/day` : ' · On campus, no transport cost'}</span></p>
+              <div className="choices">
+                {(Object.keys(ACCOMMODATIONS) as AccommodationType[]).map((type) => {
+                  const a = ACCOMMODATIONS[type];
+                  const isCur = type === curType;
+                  return (
+                    <button key={type} className="choice" disabled={isCur}
+                      onClick={() => switchAccommodation(type)}>
+                      <strong>{a.icon} {a.name} — {naira(a.fee)}/semester {isCur ? '· You live here ✅' : ''}</strong>
+                      <span>{a.blurb} {a.roommates}. Sleep → {a.sleepEnergy}% energy, comfort +{a.comfort}
+                      {a.transport ? `, transport ${naira(a.transport)}/day` : ', no transport cost'}.
+                      {!isCur && save.money < a.fee ? ` You need ${naira(a.fee - save.money)} more.` : ''}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {hasRoommate && (<>
+                <h3>🧑 Roommate: Blessing</h3>
+                <p className="muted">Traits: {(save.roommateTraits ?? []).join(' · ')} ·
+                Relationship {Math.round(save.relationships.blessing ?? 10)}/100</p>
+                <div className="choices">
+                  <button className="choice" onClick={() => applyEffect(
+                    { label: 'Roommate gist', relationship: { id: 'blessing', delta: 8 }, needs: { social: 12, fun: 8 }, minutes: 30 },
+                    'Long gist with Blessing. Roommate bond stronger 💚')}>
+                    <strong>💬 Gist with Blessing</strong><span>Social +12, relationship +8.</span></button>
+                  <button className="choice" onClick={() => applyEffect(
+                    { label: 'Asked roommate to clean', relationship: { id: 'blessing', delta: 3 }, needs: { comfort: 14 }, minutes: 20 },
+                    'Blessing cleaned her corner. Room fresh again ✨')}>
+                    <strong>🧹 Ask her to clean her corner</strong><span>Comfort +14 if she agrees.</span></button>
+                  <button className="choice" onClick={() => applyEffect(
+                    { label: 'Shared food with roommate', money: -1000, category: 'Food', relationship: { id: 'blessing', delta: 10 }, needs: { hunger: 25, social: 8 }, minutes: 40 },
+                    'Shared a plate together. Food tastes better with gist 🍛')}>
+                    <strong>🍛 Share food — ₦1,000</strong><span>Hunger +25, relationship +10.</span></button>
+                  <button className="choice" onClick={() => applyEffect(
+                    { label: 'Settled noise matter', relationship: { id: 'blessing', delta: 5 }, needs: { comfort: 10, energy: 5 }, minutes: 15 },
+                    'You both agreed: music low after 10pm. Peace restored 🤝')}>
+                    <strong>🔇 Settle the noise matter</strong><span>Comfort +10, relationship +5.</span></button>
+                </div>
+              </>)}
+              <h3>🛋️ Room customisation</h3>
+              <p className="muted">Owned items appear in your room interior and raise comfort. Tap an owned item to sell it back at half price.</p>
+              {Object.entries(FURNITURE_ITEMS).map(([id, item]) => {
+                const owned = (save.furniture ?? []).includes(id);
+                return (
+                  <div className="friend" key={id}>
+                    <div><strong>{item.icon} {item.name} {owned ? '✅ in your room' : `— ${naira(item.price)}`}</strong>
+                    <small>{item.blurb} Comfort +{item.comfort}.</small></div>
+                    <button className="btn small" onClick={() => buyFurniture(id)}>
+                      {owned ? `Sell ${naira(item.price / 2)}` : 'Buy'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            );
+          })()}
 
           {panel === 'inventory' && (
             <div className="panel-body">
@@ -1073,10 +1546,28 @@ export default function App() {
 
       {quiz && (
         <QuizModal
-          title={quiz.kind === 'impromptu' ? '📝 Impromptu Test' : '📚 Revision Quiz'}
-          subtitle={`${c.department} · 100 Level`}
+          title={quiz.kind === 'impromptu' ? '📝 Impromptu Test' : quiz.kind === 'tutoring' ? '🧑‍🏫 Tutoring Session' : '📚 Revision Quiz'}
+          subtitle={quiz.kind === 'tutoring' ? 'Teach your student — ₦1,200 per correct answer' : `${c.department} · 100 Level`}
           questions={quiz.questions}
           onFinish={finishQuiz} />
+      )}
+
+      {designTask && (
+        <section className="panel event" role="dialog" aria-label="Freelance design gig">
+          <div className="panel-body">
+            <p className="eyebrow">🎨 Freelance design · Brief {designTask.round} of 3 · Approved so far: {designTask.score}</p>
+            <h2>Client brief</h2>
+            <p className="speech">{designTask.brief}. Which look do you deliver?</p>
+            <div className="choices">
+              {designTask.options.map((opt, i) => (
+                <button key={opt} className="choice" onClick={() => answerDesign(i)}>
+                  <strong>{'ABC'[i]}. {opt}</strong>
+                </button>
+              ))}
+            </div>
+            <p className="muted">₦1,500 per approved design, paid at the end of the gig.</p>
+          </div>
+        </section>
       )}
 
       {/* Building interaction */}
@@ -1093,7 +1584,14 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <p className="muted">Balance: {naira(save.money)} · {fmtTime(save.minutes)}</p>
+            <div className="row gap wrap">
+              {(building.id === 'library') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('hustle'); }}>🧑‍🏫 Tutoring hustle</button>}
+              {(building.id === 'shops') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('hustle'); }}>🎨 Design gigs & snack stock</button>}
+              {(building.id === 'centre' || building.id === 'hostel') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('hustle'); }}>🍪 Sell snacks / hustles</button>}
+              {(building.id === 'hostel' || building.id === 'admin') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('accommodation'); }}>🏠 Accommodation & room</button>}
+              <button className="btn ghost" onClick={() => { setBuildingId(null); setPanel('wallet'); }}>👛 Wallet</button>
+            </div>
+            <p className="muted">Balance: {naira(save.money)} · {fmtTime(save.minutes)} · Energy {Math.round(save.needs.energy)}%</p>
           </div>
         </section>
       )}
@@ -1167,7 +1665,7 @@ function buildingChoices(id: string, save: SaveState): Choice[] {
       { label: '📚 Revision quiz (your course)', desc: 'Voluntary 5-question quiz from your department, quiet-library edition.', action: 'quiz-revision', effect: { label: 'Revision quiz' }, result: '' },
     ];
     case 'hostel': return [
-      { label: 'Sleep till morning 🌙', desc: 'Restore energy, advance to the next day. Allowance may land.', effect: { label: 'Sleep', sleep: true, flags: { visitedHostel: true } }, result: 'You slept well. New day, new hustle ☀️' },
+      { label: 'Sleep till morning 🌙', desc: `Restore energy to ${ACCOMMODATIONS[save.accommodation?.type ?? 'university'].sleepEnergy}% (${ACCOMMODATIONS[save.accommodation?.type ?? 'university'].name}), advance a day. Weekly allowance lands on Day ${save.allowanceNextDay}.`, effect: { label: 'Sleep', sleep: true, flags: { visitedHostel: true } }, result: 'You slept well. New day, new hustle ☀️' },
       { label: 'Take a nap (1 hour)', desc: 'Energy +35.', effect: { label: 'Nap', needs: { energy: 35 }, minutes: 60, flags: { visitedHostel: true } }, result: 'Power nap complete. Battery recharged.' },
       { label: 'Bathe & freshen up', desc: 'Hygiene and comfort restored.', effect: { label: 'Bath', needs: { hygiene: 60, comfort: 12 }, minutes: 30, flags: { visitedHostel: true } }, result: 'Fresh! Smelling like somebody’s child ✨' },
       { label: 'Tidy your corner', desc: 'Comfort up, small energy cost. Roommate will be happy.', effect: { label: 'Tidied room', needs: { comfort: 18, energy: -5 }, minutes: 40, flags: { visitedHostel: true }, relationship: { id: 'blessing', delta: 4 } }, result: 'Room looking sharp. Blessing approves.' },
@@ -1227,6 +1725,42 @@ function npcChoices(id: string, name: string, save: SaveState): Choice[] {
   ];
 }
 
+function pickRoommateEvent(): GameEvent {
+  const pool: GameEvent[] = [
+    { title: '🍲 Roommate wahala: your food!', body: 'You returned to find Blessing finished the rice you were saving. She looks very sorry… and very full.',
+      choices: [
+        { label: 'Forgive her — share next time', desc: 'Relationship up, hunger down.', effect: { label: 'Forgave roommate', relationship: { id: 'blessing', delta: 8 }, needs: { hunger: -12, social: 6 } }, result: 'She promised to cook for you on Sunday. Peace 🤝' },
+        { label: 'Vex small and set boundaries', desc: 'Comfort up, relationship down small.', effect: { label: 'Set food boundaries', relationship: { id: 'blessing', delta: -5 }, needs: { comfort: 8, hunger: -12 } }, result: 'New rule: label your food. Lesson learned.' },
+      ] },
+    { title: '🎶 Loud music while you study', body: 'Blessing is blasting music while you are trying to read for a test.',
+      choices: [
+        { label: 'Ask her to use earphones', desc: 'Calm approach.', effect: { label: 'Asked for quiet', relationship: { id: 'blessing', delta: 4 }, academics: 4, needs: { comfort: 8 }, minutes: 45 }, result: 'Earphones in. You read in peace 📚' },
+        { label: 'Join the vibe instead', desc: 'Fun up, reading postponed.', effect: { label: 'Room party', relationship: { id: 'blessing', delta: 10 }, needs: { fun: 16, social: 10, energy: -6 }, minutes: 60 }, result: 'Mini room party! Reading will wait small 😂' },
+      ] },
+    { title: '💡 NEPA don take light!', body: 'Power is out in the hostel. Heat is rising and your phone battery is at 12%.',
+      choices: [
+        { label: 'Buy recharge card & manage', desc: 'Small comfort.', effect: { label: 'Recharge card', money: -500, category: 'Data', needs: { comfort: -4, fun: 4 } }, result: 'You managed till light returned. Naija life.' },
+        { label: 'Gist outside with neighbours', desc: 'Social and fun up.', effect: { label: 'NEPA gist outside', needs: { social: 14, fun: 12, energy: -6 }, minutes: 60, relationship: { id: 'blessing', delta: 6 } }, result: 'Corridor gist till light came back. Classic hostel night.' },
+      ] },
+    { title: '🚿 Water don finish!', body: 'The hostel water tank is empty this morning. Bucket queue at the tap is serious.',
+      choices: [
+        { label: 'Fetch water early', desc: 'Hygiene saved, energy spent.', effect: { label: 'Fetched water', needs: { hygiene: 20, energy: -10 }, minutes: 40 }, result: 'You bathed fresh while others queued. Smart move.' },
+        { label: 'Manage with wipes today', desc: 'Hygiene down small.', effect: { label: 'Managed without water', needs: { hygiene: -14, comfort: -6 } }, result: 'You managed. Tomorrow, fetch early o.' },
+      ] },
+    { title: '👥 Visitors no wan go!', body: "Blessing's friends have been in the room for hours and you need to rest.",
+      choices: [
+        { label: 'Join them small, then rest', desc: 'Social up, energy down.', effect: { label: 'Hosted visitors', relationship: { id: 'blessing', delta: 8 }, needs: { social: 14, fun: 10, energy: -10 }, minutes: 90 }, result: 'Sweet gist. You slept late but happy.' },
+        { label: 'Politely ask for quiet time', desc: 'Comfort and energy up.', effect: { label: 'Asked visitors to wrap up', relationship: { id: 'blessing', delta: 2 }, needs: { comfort: 12, energy: 8 }, minutes: 20 }, result: 'They understood. Room quiet again 🤝' },
+      ] },
+    { title: '🧹 Cleaning duty dispute', body: 'It is Blessing’s turn to clean but the room is still looking somehow.',
+      choices: [
+        { label: 'Clean together with music', desc: 'Fast and fun.', effect: { label: 'Cleaned room together', relationship: { id: 'blessing', delta: 9 }, needs: { comfort: 18, hygiene: 8, energy: -8, fun: 6 }, minutes: 45 }, result: 'Room sparkling. Teamwork makes the hostel work ✨' },
+        { label: 'Leave it for her', desc: 'Comfort down.', effect: { label: 'Cleaning dispute', relationship: { id: 'blessing', delta: -4 }, needs: { comfort: -10 } }, result: 'The room stayed somehow. Tomorrow sha.' },
+      ] },
+  ];
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
 function pickEvent(save: SaveState): GameEvent {
   const pool: GameEvent[] = [
     { title: '📱 Alert from home!', body: 'Your family sent a little extra support. “Manage am well o.”',
@@ -1255,6 +1789,26 @@ function pickEvent(save: SaveState): GameEvent {
       choices: [
         { label: 'Wait it out with gist', desc: 'Social and fun up.', effect: { label: 'Rain gist', needs: { social: 12, fun: 8 }, minutes: 40 }, result: 'Rain gist is the best gist.' },
         { label: 'Run through it', desc: 'Comfort and hygiene down.', effect: { label: 'Ran through rain', needs: { comfort: -14, hygiene: -10, energy: -6 } }, result: 'Soaked but home. Hot bath needed.' },
+      ] },
+    { title: '🖨️ Urgent printing deadline!', body: 'Your lecturer wants the assignment printed and submitted in one hour. The cyber café queue is long.',
+      choices: [
+        { label: 'Pay express printing — ₦1,500', desc: 'Skip the queue, submit on time.', effect: { label: 'Express printing', money: -1500, category: 'Printing', academics: 5, minutes: 30 }, result: 'Submitted with minutes to spare. Lecturer impressed.' },
+        { label: 'Queue normally — ₦500', desc: 'Cheaper, but you may submit late.', effect: { label: 'Printing', money: -500, category: 'Printing', academics: 1, needs: { comfort: -8, energy: -6 }, minutes: 90 }, result: 'You submitted late and got the side-eye. Manage am.' },
+      ] },
+    { title: '🚌 Transport fare don increase!', body: 'Keke riders have raised fares because of fuel price. Campus waka just got costlier.',
+      choices: [
+        { label: 'Pay the new fare — ₦1,200', desc: 'No time to trek.', effect: { label: 'Keke fare (increased)', money: -1200, category: 'Transport', minutes: 30 }, result: 'You reached on time, wallet lighter.' },
+        { label: 'Trek it like a champion', desc: 'Free, but energy and hygiene drop.', effect: { label: 'Trekked across campus', needs: { energy: -14, hygiene: -10, hunger: -8, comfort: 4 }, minutes: 70 }, result: 'Legs don strong. You saved the fare!' },
+      ] },
+    { title: '📶 Data don finish!', body: 'Your data finished mid-gist. The group chat is moving without you.',
+      choices: [
+        { label: 'Buy data — ₦1,000', desc: 'Back online sharp sharp.', effect: { label: 'Data bundle', money: -1000, category: 'Data', inventory: { data: 1 }, minutes: 10 }, result: 'Data restored. Gist continues 📶' },
+        { label: 'Go offline and read', desc: 'Fun down, academics up.', effect: { label: 'Offline reading', academics: 6, needs: { fun: -8, social: -6 }, minutes: 60 }, result: 'You actually read your notes. Character development!' },
+      ] },
+    { title: '🤝 Roommate needs a loan', body: 'Blessing is short on cash for handouts and asks to borrow ₦2,000 till allowance day.',
+      choices: [
+        { label: 'Lend ₦2,000', desc: 'Roommate bond stronger.', effect: { label: 'Loan to roommate', money: -2000, category: 'Loans', relationship: { id: 'blessing', delta: 12 }, needs: { social: 6 } }, result: 'Blessing: “You be my person for life!” 💚' },
+        { label: 'Explain funds are tight', desc: 'Honesty first.', effect: { label: 'Could not lend to roommate', relationship: { id: 'blessing', delta: -3 }, needs: { comfort: -4 } }, result: 'She understood. Everybody dey manage.' },
       ] },
   ];
   return pool[Math.floor(Math.random() * pool.length)];

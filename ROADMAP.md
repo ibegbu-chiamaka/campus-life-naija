@@ -13,8 +13,8 @@ never rebuild working systems.
 | 5 | Campus locations & interactions | ✅ Done — 9 buildings with **playable interiors** (enter, walk inside, furniture/NPCs, exit), dialogue, transactions |
 | 6 | Student profile, time & needs | ✅ Done — HUD, 6 needs, mood, day/clock, notifications feed |
 | 7 | Academic & examination system | 🟡 In progress — courses/GPA/attendance + **impromptu tests & revision quizzes with real questions per department**; timetable, assignments, exam week, semester results pending |
-| 8 | Finance & student economy | 🟡 Partial — wallet, transactions, allowance, expenses, volunteer stipend; side hustles/businesses pending |
-| 9 | Hostel & accommodation | 🟡 Partial — hostel interior, roommate, sleep/bathe/tidy; allocation choices, room customisation pending |
+| 8 | Finance & student economy | ✅ Done — categorised wallet (income/expenses/by-category), weekly allowance by background + delay events, savings goal, 5 playable side hustles (tutoring, freelance design, snack selling, campus delivery, part-time shifts), expense scenarios |
+| 9 | Hostel & accommodation | ✅ Done — 4 accommodation types with semester fees/room assignment affecting sleep, comfort, hygiene, transport & events; roommate traits/interactions/events; furniture customisation drawn in the room interior |
 | 10 | Relationships & social life | 🟡 In progress — relationship scores, dialogue, **phone with 1:1 NPC chats, class group chat, notifications**; romance/rivals/associations depth pending |
 | 11 | Missions, stories & events | 🟡 Partial — 8-mission first-semester chain, random events, choice consequences; chapters/daily missions/campus events pending |
 | 12 | Inventory, shopping & customisation | 🟡 Partial — bag, usable items, campus shops; clothing equip, furniture placement pending |
@@ -52,3 +52,17 @@ relationships, NPCs, messages, missions, events, achievements) with RLS
 own-row policies. Current live schema: core tables + seeded locations/missions;
 cloud save syncs the full save JSON. New tables are added per phase, never
 duplicated.
+
+## Phase 8 + 9 update
+
+- **Needs percentages** — every need (Hunger, Energy, Hygiene, Social, Fun,
+  Comfort) shows its exact % in the HUD and Profile, colour-coded when low.
+- **Economy** — weekly allowance (₦25k/₦15k/₦8k by background, occasional
+  delay with borrow/call-home/manage choices), categorised transactions,
+  income/expense totals, savings goal with % progress, and five hustles with
+  daily limits and energy costs. Every balance change writes a transaction.
+- **Accommodation** — University Hostel ₦15k, Private Hostel ₦45k, Shared
+  Off-Campus ₦60k (+₦400/day transport), Private Apartment ₦120k
+  (+₦600/day). Existing players keep University Hostel free; switching pays
+  the semester fee. Roommate events (food, noise, NEPA, water, visitors,
+  cleaning) and 7 buyable furniture items that appear in your room.
