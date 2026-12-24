@@ -206,12 +206,14 @@ export class InteriorScene extends Phaser.Scene {
   private walkPhase = 0;
   private roomNpcs: { def: RoomNpc; view: ReturnType<typeof drawPerson> }[] = [];
   private home?: { type: AccommodationType; room: string; furniture: string[] };
+  private bagColour?: string;
 
   constructor() { super('interior'); }
 
   init(data: { character: Character; buildingId: string; bridge: SceneBridge;
-    startPos?: { gx: number; gy: number };
+    startPos?: { gx: number; gy: number }; bagColour?: string;
     home?: { type: AccommodationType; room: string; furniture: string[] } }) {
+    this.bagColour = data.bagColour;
     this.character = data.character;
     this.buildingId = data.buildingId;
     this.bridge = data.bridge;
@@ -270,7 +272,7 @@ export class InteriorScene extends Phaser.Scene {
     this.player = drawPerson(this, {
       skin: c.skin, hairStyle: c.hairStyle, hairColour: c.hairColour,
       top: c.topColour, bottom: c.bottomColour, shoes: c.shoeColour,
-      female: c.gender === 'Female',
+      female: c.gender === 'Female', bag: this.bagColour,
     }, c.nickname || c.firstName, true);
     this.place(this.player.container, this.pgx, this.pgy);
 
@@ -341,6 +343,22 @@ export class InteriorScene extends Phaser.Scene {
   }
 
   setPaused(p: boolean) { this.pausedGame = p; }
+
+  setOutfit(character: Character, bagColour?: string) {
+    this.character = character;
+    this.bagColour = bagColour;
+    if (!this.player) return;
+    const old = this.player.container;
+    const c = character;
+    this.player = drawPerson(this, {
+      skin: c.skin, hairStyle: c.hairStyle, hairColour: c.hairColour,
+      top: c.topColour, bottom: c.bottomColour, shoes: c.shoeColour,
+      female: c.gender === 'Female', bag: bagColour,
+    }, c.nickname || c.firstName, true);
+    this.place(this.player.container, this.pgx, this.pgy);
+    this.cameras.main.startFollow(this.player.container, true, 0.06, 0.06);
+    old.destroy();
+  }
   getPos() { return { gx: this.pgx, gy: this.pgy }; }
 
   // ── Drawing ────────────────────────────────────────────────────────────────

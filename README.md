@@ -45,10 +45,21 @@ the box as guest. Supabase cloud save is optional.
   with unread badges. (Real-player chat comes with multiplayer.)
 - HUD with portrait, day/clock, wallet, six decaying needs (Hunger, Energy,
   Hygiene, Social, Fun, Comfort), mood, and a mission tracker.
-- An 8-mission first-semester story chain with rewards, then free play.
-- Panels: Profile, Academics (courses, GPA, credit units, test history),
-  Wallet (transaction log), Phone (chats/group/notifications), Bag/inventory,
-  Map (walk-to or go-to), Missions.
+- **5 story chapters** (24 missions) with tracked objectives, progress bars,
+  ₦ rewards and a reputation stat, plus 3 daily + 1 weekly rotating missions
+  and 6 choice storylines (lend a friend, rumour, party vs test, lost wallet…).
+- **Campus events calendar**: Freshers Orientation (Day 2), Departmental Week,
+  Inter-Faculty Sports, Cultural Day, Talent Show, Association Elections,
+  Campus Party and End-of-Semester Celebration every 14 days — register, go
+  to the venue on the day, attend and choose how you spend it.
+- **Shopping & wardrobe**: 42-item catalogue (ankara, senator wear, sneakers,
+  bags, textbooks, power bank, earbuds, food, furniture…) across 6 shop
+  sections; buy at Campus Shops or order by phone for next-day delivery.
+  Equip outfits in the Wardrobe — your character's look changes in-world.
+  Furniture can be placed/removed in your room.
+- Panels: Profile (reputation, needs %), Academics, Wallet + Side Hustles,
+  Phone (chats/group/notifications), Bag/Shop/Wardrobe, Map,
+  Missions (story chapters / daily & weekly / events calendar).
 - Random campus events: allowance alerts, cracked phone screen, surprise
   tests, rain, free hostel rice, friends asking to borrow.
 - **Autosave to localStorage** — refresh and Continue exactly where you left

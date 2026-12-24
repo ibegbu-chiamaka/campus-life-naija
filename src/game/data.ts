@@ -94,8 +94,20 @@ export interface SaveState {
   delivery: DeliveryJob | null;
   savings: { goal: string; target: number; saved: number };
   accommodation: { type: AccommodationType; room: string };
-  furniture: string[];
+  furniture: string[]; // placed in room (drawn + comfort bonus)
   roommateTraits: string[];
+  // Phase 11/12
+  reputation: number;
+  stats: Record<string, number>;
+  missionBaseline: Record<string, number>;
+  daily: { day: number; ids: string[]; baselines: Record<string, number>; claimed: string[] };
+  weekly: { week: number; id: string; baseline: number; claimed: boolean };
+  storylinesSeen: string[];
+  eventsAttended: string[];
+  eventsRegistered: string[];
+  equipped: Record<string, string>; // slot -> item id
+  furnitureOwned: string[];
+  orders: { id: string; itemId: string; qty: number; arriveDay: number }[];
 }
 
 export const SAVE_KEY = 'campus-life-naija-save-v1';
@@ -287,6 +299,9 @@ export function categorize(label: string, amount: number): string {
   if (l.includes('dues')) return 'Dues';
   if (l.includes('lent') || l.includes('loan') || l.includes('borrow')) return 'Loans';
   if (l.includes('repair')) return 'Repairs';
+  if (l.includes('bought') || l.includes('shop') || l.includes('order')) return 'Shopping';
+  if (l.includes('sold')) return 'Sales';
+  if (l.includes('event') || l.includes('party') || l.includes('ticket')) return 'Events';
   if (l.includes('notebook') || l.includes('toiletries')) return 'Supplies';
   return amount >= 0 ? 'Other income' : 'Other expenses';
 }
@@ -354,6 +369,17 @@ export function newSave(character: Character): SaveState {
     accommodation: { type: 'university', room: 'Block C · Room 12' },
     furniture: [],
     roommateTraits: ['Friendly', 'Social', 'A little untidy'],
+    reputation: 10,
+    stats: {},
+    missionBaseline: {},
+    daily: { day: 1, ids: [], baselines: {}, claimed: [] },
+    weekly: { week: 1, id: '', baseline: 0, claimed: false },
+    storylinesSeen: [],
+    eventsAttended: [],
+    eventsRegistered: [],
+    equipped: {},
+    furnitureOwned: [],
+    orders: [],
   };
 }
 
@@ -391,6 +417,17 @@ export function migrateSave(raw: unknown): SaveState | null {
     accommodation: s.accommodation ?? base.accommodation,
     furniture: s.furniture ?? [],
     roommateTraits: s.roommateTraits ?? base.roommateTraits,
+    reputation: s.reputation ?? 10,
+    stats: s.stats ?? {},
+    missionBaseline: s.missionBaseline ?? {},
+    daily: s.daily ?? { day: s.day ?? 1, ids: [], baselines: {}, claimed: [] },
+    weekly: s.weekly ?? { week: Math.ceil((s.day ?? 1) / 7), id: '', baseline: 0, claimed: false },
+    storylinesSeen: s.storylinesSeen ?? [],
+    eventsAttended: s.eventsAttended ?? [],
+    eventsRegistered: s.eventsRegistered ?? [],
+    equipped: s.equipped ?? {},
+    furnitureOwned: s.furnitureOwned ?? [...(s.furniture ?? [])],
+    orders: s.orders ?? [],
   };
   return merged;
 }

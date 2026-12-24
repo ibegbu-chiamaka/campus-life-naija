@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CharacterPreview from './components/CharacterPreview';
 import PhonePanel from './components/PhonePanel';
+import MissionsPanel, { ALL_MISSIONS, dailyProgress, missionProgress, weeklyProgress, type EventOccurrence } from './components/MissionsPanel';
+import ShopPanel from './components/ShopPanel';
+import {
+  CHAPTERS, DAILY_TEMPLATES, STORYLINES, WEEKLY_TEMPLATES,
+  dailyForDay, eventOnDay, upcomingEvents, weeklyForWeek,
+} from './game/storyData';
+import { ITEM_BY_ID, type ShopItem } from './game/shopData';
 import QuizModal, { type QuizResult } from './components/QuizModal';
 import { pickQuestions, type QuizQuestion } from './game/questions';
 import { GROUP_AMBIENT, groupReply, npcReply as npcChatReply } from './game/chatData';
@@ -32,6 +39,9 @@ interface Effect {
   sleep?: boolean;
   label: string; // transaction / log label
   category?: string;
+  reputation?: number;
+  stat?: string | string[];
+  followUp?: { icon: string; title: string; body: string; groupFrom?: string; groupText?: string };
 }
 interface Choice { label: string; desc: string; effect: Effect; result: string; action?: 'lecture' | 'quiz-revision' }
 interface GameEvent { title: string; body: string; choices: Choice[] }
@@ -57,6 +67,28 @@ function addTx(s: SaveState, label: string, amount: number, category?: string) {
     category: category ?? categorize(label, amount),
   });
   s.transactions = s.transactions.slice(0, 120);
+}
+
+export function bumpStat(s: SaveState, key: string, n = 1) {
+  s.stats = { ...(s.stats ?? {}), [key]: (s.stats?.[key] ?? 0) + n };
+}
+
+/** (Re)generate daily + weekly missions when the day/week rolls over. */
+export function ensureDailyWeekly(s: SaveState) {
+  if (!s.daily || s.daily.day !== s.day || (s.daily.ids ?? []).length === 0) {
+    const templates = dailyForDay(s.day);
+    s.daily = {
+      day: s.day,
+      ids: templates.map((t) => t.id),
+      baselines: Object.fromEntries(templates.map((t) => [t.id, s.stats?.[t.stat] ?? 0])),
+      claimed: [],
+    };
+  }
+  const week = Math.ceil(s.day / 7);
+  if (!s.weekly || s.weekly.week !== week || !s.weekly.id) {
+    const t = weeklyForWeek(week);
+    s.weekly = { week, id: t.id, baseline: s.stats?.[t.stat] ?? 0, claimed: false };
+  }
 }
 
 function loadStoredSave(): SaveState | null {
@@ -110,6 +142,8 @@ export default function App() {
   const [designTask, setDesignTask] = useState<{ round: number; score: number; brief: string; options: string[]; answer: number } | null>(null);
   const [testPrompt, setTestPrompt] = useState(false);
   const [typing, setTyping] = useState<string | null>(null);
+  const [bagTab, setBagTab] = useState<'shop' | 'bag' | 'wardrobe'>('bag');
+  const [campusEvent, setCampusEvent] = useState<EventOccurrence | null>(null);
 
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const gameRef = useRef<GameHandle | null>(null);
@@ -121,9 +155,16 @@ export default function App() {
   panelRef.current = panel;
   saveRef.current = save;
   nearbyRef.current = nearby;
-  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt || designTask);
+  const modalOpen = Boolean(panel || buildingId || npcId || event || showSettings || showCloud || quiz || testPrompt || designTask || campusEvent);
   modalRef.current = modalOpen;
 
+  const displayCharacter: Character = save ? {
+    ...save.character,
+    topColour: (save.equipped?.top && ITEM_BY_ID[save.equipped.top]?.colour) || save.character.topColour,
+    bottomColour: (save.equipped?.bottom && ITEM_BY_ID[save.equipped.bottom]?.colour) || save.character.bottomColour,
+    shoeColour: (save.equipped?.shoes && ITEM_BY_ID[save.equipped.shoes]?.colour) || save.character.shoeColour,
+  } : defaultCharacter;
+  const bagColour = (save?.equipped?.bag && ITEM_BY_ID[save.equipped.bag]?.colour) || '#273469';
   const toast = useCallback((text: string) => {
     const id = uid();
     setToasts((t) => [...t.slice(-3), { id, text }]);
@@ -154,6 +195,42 @@ export default function App() {
       case 'test': return s.academics >= 40;
       default: return false;
     }
+  };
+
+  /** Advance story missions (Chapters 1-5) while objectives are met.
+   *  Mutates the draft save; returns toast messages to show. */
+  const checkMissions = (s: SaveState): string[] => {
+    const msgs: string[] = [];
+    ensureDailyWeekly(s);
+    while (s.missionIndex < ALL_MISSIONS.length) {
+      const m = ALL_MISSIONS[s.missionIndex];
+      // Baseline for stat goals is taken when the mission becomes current.
+      if (m.goal.type === 'stat' && s.missionBaseline?.[m.id] === undefined) {
+        s.missionBaseline = { ...(s.missionBaseline ?? {}), [m.id]: s.stats?.[m.goal.key] ?? 0 };
+      }
+      const met = m.chapter === 1
+        ? missionMet(s, m.id)
+        : (() => { const pr = missionProgress(s, m); return pr.cur >= pr.target; })();
+      if (!met) break;
+      addTx(s, `Mission reward: ${m.title}`, m.reward, 'Rewards');
+      s.reputation = clamp((s.reputation ?? 10) + (m.reputation ?? 2));
+      pushNotification(s, '🎓', 'Mission complete',
+        `${m.title} — reward ${naira(m.reward)}, reputation +${m.reputation ?? 2}.`);
+      const finishedChapter = m.chapter;
+      s.missionIndex += 1;
+      const next = ALL_MISSIONS[s.missionIndex];
+      msgs.push(`🎓 Mission complete: ${m.title} (+${naira(m.reward)})${next ? ` Next: ${next.title}` : ' — All chapters complete!'}`);
+      if (!next || next.chapter !== finishedChapter) {
+        const ch = CHAPTERS.find((x) => x.n === finishedChapter);
+        s.reputation = clamp((s.reputation ?? 10) + 5);
+        pushNotification(s, '🏆', `Chapter ${finishedChapter} complete!`,
+          `${ch?.title ?? ''} done. Reputation +5 — campus don dey know your name.`);
+        pushGroup(s, 'classrep', `🎉 Make una hail our own! Chapter ${finishedChapter} (${ch?.title ?? ''}) complete. NSU no fit carry last!`);
+        s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
+        msgs.push(`🏆 Chapter ${finishedChapter} complete: ${ch?.title ?? ''}! Reputation +5`);
+      }
+    }
+    return msgs;
   };
 
   const applyEffect = useCallback((effect: Effect, resultMsg?: string): boolean => {
@@ -208,6 +285,53 @@ export default function App() {
           setTimeout(() => toast(`📱 Alert! Weekly allowance: +${naira(amt)}`), 600);
         }
       }
+      // Phone orders arrive (Phase 12)
+      const arriving = (s.orders ?? []).filter((o) => o.arriveDay <= s.day);
+      if (arriving.length) {
+        s.orders = (s.orders ?? []).filter((o) => o.arriveDay > s.day);
+        for (const o of arriving) {
+          if (ITEM_BY_ID[o.itemId]?.category === 'furniture') {
+            if (!(s.furnitureOwned ?? []).includes(o.itemId)) s.furnitureOwned = [...(s.furnitureOwned ?? []), o.itemId];
+            if (!(s.furniture ?? []).includes(o.itemId)) s.furniture = [...(s.furniture ?? []), o.itemId];
+          } else {
+            s.inventory[o.itemId] = (s.inventory[o.itemId] ?? 0) + o.qty;
+          }
+          pushNotification(s, '📦', 'Delivery arrived',
+            `${ITEM_BY_ID[o.itemId]?.name ?? o.itemId} ×${o.qty} delivered to your hostel. Check your Bag.`);
+        }
+        setTimeout(() => toast('📦 Your phone order has arrived! Check your Bag.'), 700);
+      }
+      // Campus event reminders (Phase 11)
+      const todayEv = eventOnDay(s.day);
+      const tomorrowEv = eventOnDay(s.day + 1);
+      if (todayEv && !(s.eventsAttended ?? []).includes(todayEv.key)) {
+        pushNotification(s, todayEv.def.icon, `Today: ${todayEv.def.name}`,
+          `Happening today at ${todayEv.def.locationName}. Open Missions → Campus events, go to the venue and tap Attend.`);
+        pushGroup(s, 'classrep', `${todayEv.def.icon} TODAY na ${todayEv.def.name} for ${todayEv.def.locationName}! Who dey go? 🙌`);
+        s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
+      } else if (tomorrowEv) {
+        pushNotification(s, tomorrowEv.def.icon, `Tomorrow: ${tomorrowEv.def.name}`,
+          `Tomorrow at ${tomorrowEv.def.locationName}${tomorrowEv.def.cost ? `, entry ${naira(tomorrowEv.def.cost)}` : ', free entry'}. Plan your outfit!`);
+      }
+      ensureDailyWeekly(s);
+      // Choice storyline (Phase 11) — from Day 3, unseen ones only
+      const unseen = STORYLINES.filter((st) => !(s.storylinesSeen ?? []).includes(st.id));
+      if (s.day >= 3 && unseen.length && Math.random() < 0.5) {
+        const story = unseen[Math.floor(Math.random() * unseen.length)];
+        const showStory = (attempt: number) => {
+          if (modalRef.current && attempt < 6) { setTimeout(() => showStory(attempt + 1), 5000); return; }
+          if (modalRef.current) return;
+          setEvent({
+            title: story.title, body: story.body,
+            choices: story.choices.map((ch) => ({
+              label: ch.label, desc: ch.desc, result: ch.result,
+              effect: { ...ch.effect, stat: 'storylines',
+                flags: { ...(ch.effect.flags ?? {}), [`story_${story.id}`]: true } },
+            })),
+          });
+        };
+        setTimeout(() => showStory(0), 2400);
+      }
       // Roommate event (Phase 9) — not in a private apartment
       if ((s.accommodation?.type ?? 'university') !== 'private-apartment' && Math.random() < 0.3 * acc.eventRate + 0.12) {
         setTimeout(() => { if (!modalRef.current) setEvent(pickRoommateEvent()); }, 1600);
@@ -231,16 +355,40 @@ export default function App() {
       s.relationships[id] = clamp((s.relationships[id] ?? 10) + effect.relationship.delta);
     }
     if (effect.minutes) s.minutes += effect.minutes;
-
-    // Mission chain
-    while (s.missionIndex < MISSIONS.length && missionMet(s, MISSIONS[s.missionIndex].id)) {
-      const m = MISSIONS[s.missionIndex];
-      addTx(s, `Mission reward: ${m.title}`, m.reward, 'Rewards');
-      pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)} added to your wallet.`);
-      s.missionIndex += 1;
-      const next = MISSIONS[s.missionIndex];
-      setTimeout(() => toast(`🎓 Mission complete: ${m.title} (+${naira(m.reward)})${next ? ` Next: ${next.title}` : ' — Free play unlocked!'}`), 350);
+    if (effect.reputation) s.reputation = clamp((s.reputation ?? 10) + effect.reputation);
+    // Objective counters (Phase 11) — explicit stat tags + label heuristics
+    const statKeys = new Set<string>(
+      effect.stat ? (Array.isArray(effect.stat) ? effect.stat : [effect.stat]) : []);
+    const lbl = effect.label.toLowerCase();
+    if (effect.attendance) statKeys.add('lectures');
+    if (/study|assignment|library/.test(lbl) && !/tips/.test(lbl)) statKeys.add('studies');
+    if (/chat|joke|gist|hangout|hang out|roommate gist|group/.test(lbl)) statKeys.add('socials');
+    if (/jollof|swallow|chops|suya|meat pie|shared food/.test(lbl) && (effect.money ?? 0) < 0) statKeys.add('meals');
+    if (/football|jog|match|exercise/.test(lbl)) statKeys.add('exercises');
+    if ((effect.money ?? 0) < 0 && /bought|buy|data bundle|notebook|toiletries|printing/.test(lbl)) statKeys.add('purchases');
+    for (const k of statKeys) bumpStat(s, k);
+    // Passive item boosts (Phase 12)
+    if (statKeys.has('studies') && ((s.inventory['textbook'] ?? 0) > 0 || (s.inventory['past-questions'] ?? 0) > 0)) {
+      s.academics = clamp(s.academics + 3);
     }
+    if (effect.followUp) {
+      pushNotification(s, effect.followUp.icon, effect.followUp.title, effect.followUp.body);
+      if (effect.followUp.groupText) {
+        pushGroup(s, effect.followUp.groupFrom ?? 'amara', effect.followUp.groupText);
+        s.unread = { ...s.unread, group: (s.unread.group ?? 0) + 1 };
+      }
+    }
+    // Storyline seen tracking
+    for (const f of Object.keys(effect.flags ?? {})) {
+      if (f.startsWith('story_')) {
+        const id = f.slice(6);
+        if (!(s.storylinesSeen ?? []).includes(id)) s.storylinesSeen = [...(s.storylinesSeen ?? []), id];
+      }
+    }
+
+    // Mission chain (Chapters 1-5)
+    const missionMsgs = checkMissions(s);
+    missionMsgs.forEach((msg, i) => setTimeout(() => toast(msg), 350 + i * 900));
     s.savedAt = new Date().toISOString();
     saveRef.current = s; // sync now: a following update in the same tick must build on this, not overwrite it
     setSave(s);
@@ -254,10 +402,14 @@ export default function App() {
     if (!cur) return;
     const s: SaveState = JSON.parse(JSON.stringify(cur));
     fn(s);
+    // Hustles/shop/events mutate directly — story missions must still advance.
+    const missionMsgs = checkMissions(s);
     s.savedAt = new Date().toISOString();
     saveRef.current = s;
     setSave(s);
-  }, []);
+    missionMsgs.forEach((msg, i) => setTimeout(() => toast(msg), 400 + i * 900));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toast]);
 
   // ── Persistence ───────────────────────────────────────────────────────────
   useEffect(() => {
@@ -336,6 +488,7 @@ export default function App() {
         mutate((sv) => {
           sv.delivery = null;
           addTx(sv, `Campus delivery to ${job.targetName}${late ? ' (late)' : ''}`, pay, 'Hustle income');
+          bumpStat(sv, 'hustles'); bumpStat(sv, 'hustleEarnings', pay);
           sv.needs.energy = clamp(sv.needs.energy - 8);
           pushNotification(sv, '🛵', 'Delivery complete', `Delivered to ${job.targetName}. +${naira(pay)}${late ? ' (halved — you were late)' : ''}.`);
         });
@@ -375,7 +528,7 @@ export default function App() {
   useEffect(() => {
     if (screen !== 'game' || !save || !canvasHostRef.current || gameRef.current) return;
     if (save.interior) setInteriorId(save.interior.buildingId);
-    gameRef.current = createGame(canvasHostRef.current, save.character, save.pos, {
+    gameRef.current = createGame(canvasHostRef.current, displayCharacter, save.pos, {
       onNearby: (t) => setNearby(t),
       onNpcClick: (id) => openNpc(id),
       onInteractKey: () => interact(),
@@ -397,13 +550,23 @@ export default function App() {
       type: save.accommodation?.type ?? 'university',
       room: save.accommodation?.room ?? 'Block C · Room 12',
       furniture: save.furniture ?? [],
-    });
+    }, bagColour);
     return () => { gameRef.current?.destroy(); gameRef.current = null; };
     // Mount once per game session; character/pos changes are handled in-world.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [screen]);
 
   useEffect(() => { gameRef.current?.setPaused(modalOpen); }, [modalOpen]);
+
+  // Generate today's daily/weekly missions as soon as the game loads.
+  useEffect(() => {
+    if (screen !== 'game' || !saveRef.current) return;
+    const cur = saveRef.current;
+    if (cur.daily?.day !== cur.day || (cur.daily?.ids ?? []).length === 0 || !cur.weekly?.id) {
+      mutate((sv) => ensureDailyWeekly(sv));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
 
   // ── Clock, needs decay, random events ─────────────────────────────────────
   useEffect(() => {
@@ -413,13 +576,13 @@ export default function App() {
       const s: SaveState = JSON.parse(JSON.stringify(saveRef.current));
       s.minutes += 2; // 1 real second = 2 game minutes
       const late = s.minutes >= 23 * 60 || s.minutes < 5 * 60;
-      s.needs.hunger = clamp(s.needs.hunger - 0.14);
-      s.needs.energy = clamp(s.needs.energy - (late ? 0.35 : 0.1));
+      s.needs.hunger = clamp(s.needs.hunger - 0.1);
+      s.needs.energy = clamp(s.needs.energy - (late ? 0.28 : 0.075));
       s.needs.hygiene = clamp(s.needs.hygiene - 0.05);
       s.needs.social = clamp(s.needs.social - 0.07);
-      s.needs.fun = clamp(s.needs.fun - 0.08);
+      s.needs.fun = clamp(s.needs.fun - ((s.inventory['earbuds'] ?? 0) > 0 ? 0.035 : 0.06));
       s.needs.comfort = clamp(s.needs.comfort - 0.05);
-      if (s.minutes >= 1440) { s.minutes -= 1440; s.day += 1; }
+      if (s.minutes >= 1440) { s.minutes -= 1440; s.day += 1; ensureDailyWeekly(s); }
       if (s.delivery && (s.day > s.delivery.day || (s.day === s.delivery.day && s.minutes > s.delivery.deadline + 240))) {
         pushNotification(s, '🛵', 'Delivery cancelled', `You missed the delivery to ${s.delivery.targetName} by too long. The customer cancelled.`);
         s.delivery = null;
@@ -617,6 +780,7 @@ export default function App() {
     if (kind === 'tutoring') {
       const pay = result.score * 1200;
       if (pay > 0) addTx(s, `Tutoring session (${result.score}/${result.total} correct)`, pay, 'Hustle income');
+      bumpStat(s, 'hustles'); bumpStat(s, 'hustleEarnings', pay);
       s.needs.energy = clamp(s.needs.energy - 10);
       s.needs.social = clamp(s.needs.social + 6);
       s.minutes += 60;
@@ -651,13 +815,9 @@ export default function App() {
       pushGroup(s, 'amara', pct >= 0.5
         ? 'That test no too hard sha. How una do? 👀'
         : 'Omo that test humble me 😭 Library from tomorrow, no excuses.');
-    // mission check (test prep mission)
-    while (s.missionIndex < MISSIONS.length && missionMet(s, MISSIONS[s.missionIndex].id)) {
-      const m = MISSIONS[s.missionIndex];
-      addTx(s, `Mission reward: ${m.title}`, m.reward, 'Rewards');
-      pushNotification(s, '🎓', 'Mission complete', `${m.title} — reward ${naira(m.reward)}.`);
-      s.missionIndex += 1;
-    }
+    bumpStat(s, 'quizzes');
+    if (pct >= 0.7) s.reputation = clamp((s.reputation ?? 10) + 2);
+    checkMissions(s).forEach((msg, i) => setTimeout(() => toast(msg), 600 + i * 900));
     saveRef.current = s;
     setSave(s);
     toast(`📝 ${result.score}/${result.total} — Grade ${grade}${pct >= 0.8 ? ' · +₦2,000 reward!' : ''}`);
@@ -725,6 +885,7 @@ export default function App() {
       const pay = score * 1500;
       mutate((sv) => {
         if (pay > 0) addTx(sv, `Freelance design gig (${score}/3 briefs)`, pay, 'Hustle income');
+        bumpStat(sv, 'hustles'); bumpStat(sv, 'hustleEarnings', pay);
         sv.needs.energy = clamp(sv.needs.energy - 12);
         sv.needs.fun = clamp(sv.needs.fun + 6);
         sv.minutes += 90;
@@ -761,6 +922,7 @@ export default function App() {
       bumpHustle(sv, 'snacks');
       sv.snackStock -= sold;
       addTx(sv, `Snack sales (${sold} packs)`, revenue, 'Hustle income');
+      bumpStat(sv, 'hustles'); bumpStat(sv, 'hustleEarnings', revenue);
       sv.needs.energy = clamp(sv.needs.energy - 8);
       sv.needs.social = clamp(sv.needs.social + 8);
       sv.minutes += 60;
@@ -795,6 +957,7 @@ export default function App() {
     mutate((sv) => {
       bumpHustle(sv, 'shift');
       addTx(sv, place + (bonus ? ' + tip' : ''), 3500 + bonus, 'Hustle income');
+      bumpStat(sv, 'hustles'); bumpStat(sv, 'hustleEarnings', 3500 + bonus);
       sv.needs.energy = clamp(sv.needs.energy - 20);
       sv.needs.hunger = clamp(sv.needs.hunger - 10);
       sv.needs.social = clamp(sv.needs.social + 8);
@@ -844,7 +1007,8 @@ export default function App() {
       if (!window.confirm(`Sell your ${item.name} for ${naira(item.price / 2)}?`)) return;
       mutate((sv) => {
         sv.furniture = sv.furniture.filter((f) => f !== id);
-        addTx(sv, `Sold ${item.name}`, Math.round(item.price / 2), 'Room');
+        sv.furnitureOwned = (sv.furnitureOwned ?? []).filter((f) => f !== id);
+        addTx(sv, `Sold ${item.name}`, Math.round(item.price / 2), 'Sales');
         sv.needs.comfort = clamp(sv.needs.comfort - item.comfort);
       });
       toast(`Sold ${item.name}.`);
@@ -854,6 +1018,8 @@ export default function App() {
     mutate((sv) => {
       addTx(sv, `Furniture — ${item.name}`, -item.price, 'Room');
       sv.furniture = [...(sv.furniture ?? []), id];
+      sv.furnitureOwned = [...(sv.furnitureOwned ?? []), id];
+      bumpStat(sv, 'purchases');
       sv.needs.comfort = clamp(sv.needs.comfort + item.comfort);
       pushNotification(sv, item.icon, 'Room upgraded', `${item.name} added to your room. Comfort +${item.comfort}. Enter your hostel to see it.`);
     });
@@ -876,6 +1042,236 @@ export default function App() {
       }
     });
     toast(amount > 0 ? `🐷 Saved ${naira(amount)} toward your goal.` : `Withdrew ${naira(-amount)} from savings.`);
+  };
+
+
+  // ── Phase 11: daily/weekly claims + campus events ─────────────────────────
+  const claimDaily = (id: string) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const t = DAILY_TEMPLATES.find((x) => x.id === id);
+    if (!t || (cur.daily?.claimed ?? []).includes(id)) return;
+    const prog = dailyProgress(cur, id);
+    if (prog.cur < prog.target) { toast('Not finished yet — check the progress bar.'); return; }
+    mutate((sv) => {
+      ensureDailyWeekly(sv);
+      sv.daily = { ...sv.daily, claimed: [...(sv.daily.claimed ?? []), id] };
+      addTx(sv, `Daily mission: ${t.title}`, t.reward, 'Rewards');
+      sv.reputation = clamp((sv.reputation ?? 10) + 1);
+      pushNotification(sv, '📅', 'Daily mission claimed', `${t.title} — +${naira(t.reward)}.`);
+    });
+    toast(`📅 Daily mission reward: +${naira(t.reward)}`);
+    beep();
+  };
+
+  const claimWeekly = () => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const t = WEEKLY_TEMPLATES.find((x) => x.id === cur.weekly?.id);
+    if (!t || cur.weekly.claimed) return;
+    const prog = weeklyProgress(cur);
+    if (prog.cur < prog.target) { toast('Weekly mission not finished yet.'); return; }
+    mutate((sv) => {
+      sv.weekly = { ...sv.weekly, claimed: true };
+      addTx(sv, `Weekly mission: ${t.title}`, t.reward, 'Rewards');
+      sv.reputation = clamp((sv.reputation ?? 10) + 4);
+      pushNotification(sv, '🏆', 'Weekly mission claimed', `${t.title} — +${naira(t.reward)}, reputation +4.`);
+    });
+    toast(`🏆 Weekly mission reward: +${naira(t.reward)}`);
+    beep();
+  };
+
+  const canAttendEvent = (occ: EventOccurrence): boolean => {
+    const cur = saveRef.current;
+    if (!cur || occ.day !== cur.day) return false;
+    if (interiorId === occ.def.locationId) return true;
+    const b = BUILDINGS.find((x) => x.id === occ.def.locationId);
+    if (!b) return false;
+    return Math.hypot(cur.pos.gx - b.door.gx, cur.pos.gy - b.door.gy) <= 3.5;
+  };
+
+  const goToEvent = (occ: EventOccurrence) => {
+    const b = BUILDINGS.find((x) => x.id === occ.def.locationId);
+    if (!b) return;
+    setPanel(null);
+    if (interiorId && interiorId !== occ.def.locationId) exitBuilding();
+    setTimeout(() => {
+      gameRef.current?.teleport(b.door.gx, b.door.gy);
+      toast(`📍 You are at ${b.name}. ${occ.day === (saveRef.current?.day ?? -1)
+        ? 'Open Missions → Campus events and tap Attend now!'
+        : `${occ.def.name} is on Day ${occ.day}.`}`);
+    }, interiorId && interiorId !== occ.def.locationId ? 500 : 50);
+  };
+
+  const registerEvent = (occ: EventOccurrence) => {
+    mutate((sv) => {
+      if (!(sv.eventsRegistered ?? []).includes(occ.key))
+        sv.eventsRegistered = [...(sv.eventsRegistered ?? []), occ.key];
+      pushNotification(sv, '📌', `Registered: ${occ.def.name}`,
+        `Day ${occ.day} at ${occ.def.locationName}. We go remind you.`);
+    });
+    toast(`📌 Registered for ${occ.def.name} (Day ${occ.day}).`);
+  };
+
+  const attendEvent = (occ: EventOccurrence) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    if ((cur.eventsAttended ?? []).includes(occ.key)) { toast('You already attended this one.'); return; }
+    if (occ.day !== cur.day) { toast(`${occ.def.name} is on Day ${occ.day}, not today.`); return; }
+    if (!canAttendEvent(occ)) { toast(`Go to ${occ.def.locationName} first, then attend.`); return; }
+    if (cur.money < occ.def.cost) {
+      toast(`Entry is ${naira(occ.def.cost)} — you have ${naira(cur.money)}. Hustle small first!`);
+      return;
+    }
+    setPanel(null);
+    setCampusEvent(occ);
+  };
+
+  const chooseEventOption = (occ: EventOccurrence, idx: number) => {
+    const choice = occ.def.choices[idx];
+    if (!choice) return;
+    const cur = saveRef.current;
+    if (!cur) return;
+    const totalCost = occ.def.cost + Math.max(0, -(choice.effect.money ?? 0));
+    if (cur.money < totalCost) { toast(`You need ${naira(totalCost)} in total — you have ${naira(cur.money)}.`); return; }
+    setCampusEvent(null);
+    mutate((sv) => {
+      if (occ.def.cost > 0) addTx(sv, `Event entry — ${occ.def.name}`, -occ.def.cost, 'Events');
+      sv.eventsAttended = [...(sv.eventsAttended ?? []), occ.key];
+      bumpStat(sv, 'events');
+      bumpStat(sv, 'socials');
+    });
+    const ok = applyEffect({
+      ...choice.effect,
+      label: choice.effect.label || occ.def.name,
+      category: choice.effect.category ?? 'Events',
+      reputation: (choice.effect.reputation ?? 0) + 3,
+      minutes: (choice.effect.minutes ?? 0) + 90,
+      followUp: choice.effect.followUp ?? {
+        icon: occ.def.icon, title: occ.def.name,
+        body: `You attended ${occ.def.name} at ${occ.def.locationName}. Reputation +3.`,
+        groupFrom: 'ngozi',
+        groupText: `${occ.def.icon} ${occ.def.name} was lit! Who else show face? Pictures dey my status 📸`,
+      },
+    }, choice.result);
+    if (ok) beep();
+  };
+
+  // ── Phase 12: shop, inventory, wardrobe ───────────────────────────────────
+  const buyItem = (item: ShopItem, qty: number, online: boolean) => {
+    const cur = saveRef.current;
+    if (!cur) return;
+    const total = item.price * qty + (online ? 500 : 0);
+    if (cur.money < total) { toast(`You need ${naira(total)} — you have ${naira(cur.money)}.`); return; }
+    if (item.category === 'furniture' && (cur.furnitureOwned ?? []).includes(item.id)) {
+      toast('You already own this furniture. Place it from your Bag.');
+      return;
+    }
+    mutate((sv) => {
+      addTx(sv, `${online ? 'Phone order' : 'Bought'} ${item.name}${qty > 1 ? ` ×${qty}` : ''}`,
+        -total, item.category === 'furniture' ? 'Room' : 'Shopping');
+      bumpStat(sv, 'purchases', qty);
+      if (online) {
+        sv.orders = [...(sv.orders ?? []),
+          { id: uid(), itemId: item.id, qty, arriveDay: sv.day + 1 }];
+        pushNotification(sv, '📦', 'Order placed',
+          `${item.name} ×${qty} ordered by phone. Delivery rider arrives tomorrow (Day ${sv.day + 1}).`);
+      } else if (item.category === 'furniture') {
+        sv.furnitureOwned = [...(sv.furnitureOwned ?? []), item.id];
+        sv.furniture = [...(sv.furniture ?? []), item.id];
+        sv.needs.comfort = clamp(sv.needs.comfort + (FURNITURE_ITEMS[item.id]?.comfort ?? 0));
+      } else {
+        sv.inventory[item.id] = (sv.inventory[item.id] ?? 0) + qty;
+      }
+      sv.minutes += online ? 10 : 15;
+      checkMissions(sv);
+    });
+    toast(online
+      ? `📱 Ordered ${item.name} — arrives tomorrow.`
+      : `${item.icon} Bought ${item.name}${qty > 1 ? ` ×${qty}` : ''}. Check your Bag!`);
+    beep();
+  };
+
+  const useItem = (item: ShopItem) => {
+    const cur = saveRef.current;
+    if (!cur || (cur.inventory[item.id] ?? 0) <= 0) return;
+    applyEffect({
+      label: `Used ${item.name}`,
+      inventory: { [item.id]: -1 },
+      needs: item.needs,
+      academics: item.academics,
+      minutes: 15,
+    }, `Used ${item.name}.`);
+  };
+
+  const sellItem = (item: ShopItem) => {
+    const cur = saveRef.current;
+    if (!cur || (cur.inventory[item.id] ?? 0) <= 0) return;
+    const price = Math.round(item.price / 2);
+    mutate((sv) => {
+      sv.inventory[item.id] = Math.max(0, (sv.inventory[item.id] ?? 0) - 1);
+      if (item.equipSlot && sv.equipped?.[item.equipSlot] === item.id && (sv.inventory[item.id] ?? 0) <= 0) {
+        const eq = { ...sv.equipped };
+        delete eq[item.equipSlot];
+        sv.equipped = eq;
+      }
+      addTx(sv, `Sold ${item.name}`, price, 'Sales');
+    });
+    toast(`Sold ${item.name} for ${naira(price)}.`);
+    beep();
+  };
+
+  const equipItem = (slot: string, itemId: string | null) => {
+    mutate((sv) => {
+      const eq = { ...(sv.equipped ?? {}) };
+      if (itemId) eq[slot] = itemId; else delete eq[slot];
+      sv.equipped = eq;
+      sv.needs.comfort = clamp(sv.needs.comfort + (itemId ? 3 : 0));
+      sv.needs.fun = clamp(sv.needs.fun + (itemId ? 3 : 0));
+    });
+    // Reflect the new outfit in the Phaser world immediately.
+    setTimeout(() => {
+      const now = saveRef.current;
+      if (!now) return;
+      const dc: Character = {
+        ...now.character,
+        topColour: (now.equipped?.top && ITEM_BY_ID[now.equipped.top]?.colour) || now.character.topColour,
+        bottomColour: (now.equipped?.bottom && ITEM_BY_ID[now.equipped.bottom]?.colour) || now.character.bottomColour,
+        shoeColour: (now.equipped?.shoes && ITEM_BY_ID[now.equipped.shoes]?.colour) || now.character.shoeColour,
+      };
+      const bag = (now.equipped?.bag && ITEM_BY_ID[now.equipped.bag]?.colour) || '#273469';
+      gameRef.current?.setOutfit(dc, bag);
+    }, 30);
+    toast(itemId ? `👗 Equipped ${ITEM_BY_ID[itemId]?.name ?? 'item'} — fresh look!` : 'Back to your creator outfit.');
+    beep();
+  };
+
+  const toggleFurniture = (id: string) => {
+    const item = FURNITURE_ITEMS[id];
+    mutate((sv) => {
+      const placed = (sv.furniture ?? []).includes(id);
+      sv.furniture = placed
+        ? sv.furniture.filter((f) => f !== id)
+        : [...(sv.furniture ?? []), id];
+      sv.needs.comfort = clamp(sv.needs.comfort + (placed ? -(item?.comfort ?? 0) : (item?.comfort ?? 0)));
+    });
+    toast((saveRef.current?.furniture ?? []).includes(id)
+      ? `${item?.icon} ${item?.name} placed in your room — enter your hostel to see it.`
+      : `${item?.icon} ${item?.name} stored.`);
+  };
+
+  const sellFurniture = (id: string) => {
+    const item = FURNITURE_ITEMS[id];
+    if (!item) return;
+    if (!window.confirm(`Sell your ${item.name} for ${naira(Math.round(item.price / 2))}?`)) return;
+    mutate((sv) => {
+      const wasPlaced = (sv.furniture ?? []).includes(id);
+      sv.furniture = sv.furniture.filter((f) => f !== id);
+      sv.furnitureOwned = (sv.furnitureOwned ?? []).filter((f) => f !== id);
+      if (wasPlaced) sv.needs.comfort = clamp(sv.needs.comfort - item.comfort);
+      addTx(sv, `Sold ${item.name}`, Math.round(item.price / 2), 'Sales');
+    });
+    toast(`Sold ${item.name}.`);
   };
 
   // ── Phone chat ────────────────────────────────────────────────────────────
@@ -921,6 +1317,7 @@ export default function App() {
     const cur = saveRef.current;
     if (!cur) return;
     appendChat('group', { id: uid(), from: 'me', text, day: cur.day, time: fmtTime(cur.minutes) }, false);
+    mutate((sv) => { bumpStat(sv, 'groupPosts'); bumpStat(sv, 'socials'); });
     setTyping('group');
     const replies = groupReply(text);
     replies.forEach((r, i) => {
@@ -951,7 +1348,7 @@ export default function App() {
 
   const building = BUILDINGS.find((b) => b.id === buildingId);
   const npc = NPCS.find((n) => n.id === npcId);
-  const mission = save ? MISSIONS[save.missionIndex] : undefined;
+  const mission = save ? ALL_MISSIONS[save.missionIndex] : undefined;
   const unreadTotal = save
     ? Object.values(save.unread ?? {}).reduce((a, b) => a + b, 0)
       + save.notifications.filter((n) => !n.read).length
@@ -1084,13 +1481,13 @@ export default function App() {
 
   // ── In-game ───────────────────────────────────────────────────────────────
   return (
-    <div className="shell game-shell">
+    <div className={`shell game-shell${modalOpen ? ' modal-open' : ''}`}>
       <div className="canvas-host" ref={canvasHostRef} />
 
       {/* HUD */}
       <header className="hud-top">
         <div className="hud-card identity">
-          <div className="portrait"><CharacterPreview c={c} size={44} /></div>
+          <div className="portrait"><CharacterPreview c={displayCharacter} size={44} bagColour={bagColour} /></div>
           <div>
             <strong>{c.nickname}</strong>
             <small>100 Level · First Semester</small>
@@ -1130,13 +1527,15 @@ export default function App() {
           <strong>Deliver to {save.delivery.targetName}</strong>
           <span>Enter the building before {fmtTime(save.delivery.deadline)} (Day {save.delivery.day}) to get paid.</span>
         </>) : mission ? (<>
-          <small>🎯 Current mission</small>
+          <small>🎯 Chapter {mission.chapter} · {CHAPTERS.find((x) => x.n === mission.chapter)?.title}</small>
           <strong>{mission.title}</strong>
-          <span>{mission.hint}</span>
+          <span>{mission.hint} ({missionProgress(save, mission).cur.toLocaleString()}/{missionProgress(save, mission).target.toLocaleString()})</span>
+          {eventOnDay(save.day) && !(save.eventsAttended ?? []).includes(eventOnDay(save.day)!.key) &&
+            <span>{eventOnDay(save.day)!.def.icon} Today: {eventOnDay(save.day)!.def.name} at {eventOnDay(save.day)!.def.locationName}!</span>}
         </>) : (<>
-          <small>🎓 First semester complete</small>
+          <small>🎓 All chapters complete</small>
           <strong>Free play</strong>
-          <span>Explore, hustle, socialise — your story continues.</span>
+          <span>Daily missions, events, hustles — your story continues.</span>
         </>)}
       </button>
 
@@ -1180,7 +1579,7 @@ export default function App() {
             <div className="panel-body">
               <h2>{c.firstName} {c.lastName} “{c.nickname}”</h2>
               <div className="profile-grid">
-                <CharacterPreview c={c} size={120} />
+                <CharacterPreview c={displayCharacter} size={120} bagColour={bagColour} />
                 <ul className="facts">
                   <li><b>Department</b>{c.department}</li>
                   <li><b>Personality</b>{c.personality}</li>
@@ -1188,6 +1587,7 @@ export default function App() {
                   <li><b>Level</b>100 Level · First Semester · Day {save.day}</li>
                   <li><b>Mood</b>{mood.label}</li>
                   <li><b>Wallet</b>{naira(save.money)}</li>
+                  <li><b>Reputation</b>⭐ {Math.round(save.reputation ?? 10)}/100</li>
                   <li><b>Accommodation</b>{ACCOMMODATIONS[save.accommodation?.type ?? 'university'].name} · {save.accommodation?.room}</li>
                 </ul>
               </div>
@@ -1210,6 +1610,8 @@ export default function App() {
               <div className="row gap wrap">
                 <button className="btn" onClick={() => setPanel('accommodation')}>🏠 Accommodation & room</button>
                 <button className="btn" onClick={() => setPanel('hustle')}>💼 Side hustles</button>
+                <button className="btn" onClick={() => { setBagTab('wardrobe'); setPanel('inventory'); }}>👗 Wardrobe</button>
+                <button className="btn" onClick={() => { setBagTab('shop'); setPanel('inventory'); }}>🛍️ Shop</button>
               </div>
               <h3>Cloud save (optional)</h3>
               {supabaseConfigured ? (
@@ -1453,27 +1855,10 @@ export default function App() {
           })()}
 
           {panel === 'inventory' && (
-            <div className="panel-body">
-              <h2>🎒 Bag</h2>
-              {Object.entries(ITEMS).map(([id, item]) => {
-                const count = save.inventory[id] ?? 0;
-                return (
-                  <div className="friend" key={id}>
-                    <div><strong>{item.icon} {item.name} × {count}</strong><small>{item.blurb}</small></div>
-                    <button className="btn small" disabled={count <= 0} onClick={() => {
-                      const effects: Record<string, Effect> = {
-                        snack: { label: 'Ate meat pie', inventory: { snack: -1 }, needs: { hunger: 25, fun: 5 } },
-                        data: { label: 'Used data bundle', inventory: { data: -1 }, needs: { fun: 15, social: 10 } },
-                        notebook: { label: 'Studied notes', inventory: { notebook: -1 }, academics: 6 },
-                        toiletries: { label: 'Freshened up', inventory: { toiletries: -1 }, needs: { hygiene: 45, comfort: 10 } },
-                      };
-                      applyEffect(effects[id], `Used ${item.name}.`);
-                    }}>Use</button>
-                  </div>
-                );
-              })}
-              <p className="muted">Buy more at the Campus Shops.</p>
-            </div>
+            <ShopPanel save={save} displayCharacter={displayCharacter} bagColour={bagColour}
+              initialTab={bagTab} key={bagTab}
+              onBuy={buyItem} onUse={useItem} onSell={sellItem} onEquip={equipItem}
+              onToggleFurniture={toggleFurniture} onSellFurniture={sellFurniture} />
           )}
 
           {panel === 'map' && (
@@ -1498,17 +1883,10 @@ export default function App() {
           )}
 
           {panel === 'missions' && (
-            <div className="panel-body">
-              <h2>🎯 First Semester Missions</h2>
-              {MISSIONS.map((m, i) => (
-                <div className={`mission-row ${i < save.missionIndex ? 'done' : i === save.missionIndex ? 'current' : ''}`} key={m.id}>
-                  <span>{i < save.missionIndex ? '✅' : i === save.missionIndex ? '🎯' : '🔒'}</span>
-                  <div><strong>{m.title}</strong><small>{m.hint} · Reward {naira(m.reward)}</small></div>
-                </div>
-              ))}
-              {save.missionIndex >= MISSIONS.length &&
-                <p className="muted">All first-semester missions complete. Free play — build your own story!</p>}
-            </div>
+            <MissionsPanel save={save}
+              onClaimDaily={claimDaily} onClaimWeekly={claimWeekly}
+              onGoEvent={goToEvent} onAttendEvent={attendEvent}
+              canAttend={canAttendEvent} onRegisterEvent={registerEvent} />
           )}
         </section>
       )}
@@ -1589,9 +1967,36 @@ export default function App() {
               {(building.id === 'shops') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('hustle'); }}>🎨 Design gigs & snack stock</button>}
               {(building.id === 'centre' || building.id === 'hostel') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('hustle'); }}>🍪 Sell snacks / hustles</button>}
               {(building.id === 'hostel' || building.id === 'admin') && <button className="btn" onClick={() => { setBuildingId(null); setPanel('accommodation'); }}>🏠 Accommodation & room</button>}
+              {building.id === 'shops' && <button className="btn primary" onClick={() => { setBuildingId(null); setBagTab('shop'); setPanel('inventory'); }}>🛍️ Open full shop</button>}
+              {(() => { const occ = eventOnDay(save.day);
+                return occ && occ.def.locationId === building.id && !(save.eventsAttended ?? []).includes(occ.key)
+                  ? <button className="btn primary" onClick={() => { setBuildingId(null); attendEvent(occ); }}>
+                      {occ.def.icon} Attend {occ.def.name} (today!)</button>
+                  : null; })()}
               <button className="btn ghost" onClick={() => { setBuildingId(null); setPanel('wallet'); }}>👛 Wallet</button>
             </div>
             <p className="muted">Balance: {naira(save.money)} · {fmtTime(save.minutes)} · Energy {Math.round(save.needs.energy)}%</p>
+          </div>
+        </section>
+      )}
+
+      {/* Campus event activity */}
+      {campusEvent && (
+        <section className="panel event" role="dialog" aria-label={campusEvent.def.name}>
+          <div className="panel-body">
+            <p className="eyebrow">{campusEvent.def.icon} Campus event · {campusEvent.def.locationName}
+              {campusEvent.def.cost > 0 ? ` · Entry ${naira(campusEvent.def.cost)}` : ' · Free entry'}</p>
+            <h2>{campusEvent.def.name}</h2>
+            <p>{campusEvent.def.blurb} The whole campus is here — how do you spend it?</p>
+            <div className="choices">
+              {campusEvent.def.choices.map((choice, i) => (
+                <button key={choice.label} className="choice"
+                  onClick={() => chooseEventOption(campusEvent, i)}>
+                  <strong>{choice.label}</strong><span>{choice.desc}</span>
+                </button>
+              ))}
+            </div>
+            <button className="btn ghost" onClick={() => setCampusEvent(null)}>Not now</button>
           </div>
         </section>
       )}
@@ -1649,6 +2054,9 @@ function buildingChoices(id: string, save: SaveState): Choice[] {
       save.flags.registered
         ? { label: 'Check my records', desc: 'Confirm everything is in order.', effect: { label: 'Admin visit', needs: { comfort: 5 }, minutes: 20 }, result: 'Records complete. You are officially an NSU student 🎓' }
         : { label: 'Complete admission registration', desc: 'Submit your documents and get your matric number.', effect: { label: 'Registration', flags: { registered: true }, needs: { comfort: 10, social: 5 }, minutes: 60 }, result: 'Registration complete! Matric number secured 🎓' },
+      save.flags.coursesRegistered
+        ? { label: 'Check course registration', desc: 'All courses registered for the semester.', effect: { label: 'Course check', academics: 2, minutes: 15 }, result: 'Courses confirmed. No carryover loading, IJN 🙏' }
+        : { label: 'Register your courses', desc: 'Sign up for this semester’s courses and credit units.', effect: { label: 'Course registration', flags: { coursesRegistered: true }, academics: 4, needs: { comfort: 6 }, minutes: 45 }, result: 'Courses registered! Timetable don set 📚' },
       { label: 'Pay departmental dues — ₦2,500', desc: 'Association dues, handouts and departmental week.', effect: { label: 'Departmental dues', money: -2500, needs: { social: 8 }, minutes: 30 }, result: 'Dues paid. Receipt safely inside your file.' },
       { label: 'Ask about bursary & scholarships', desc: 'Free money is the best money.', effect: { label: 'Bursary enquiry', academics: 2, minutes: 30 }, result: 'The officer explains the process. Keep your GPA up!' },
     ];
@@ -1690,7 +2098,7 @@ function buildingChoices(id: string, save: SaveState): Choice[] {
     ];
     case 'centre': return [
       { label: 'Hang out & gist', desc: 'Social +20, fun +15.', effect: { label: 'Student Centre hangout', needs: { social: 20, fun: 15 }, minutes: 60 }, result: 'Good people, good gist. Campus feels like home.' },
-      { label: 'Attend association meeting', desc: 'Meet people, learn the ropes.', effect: { label: 'Association meeting', needs: { social: 14 }, academics: 2, minutes: 60, relationship: { id: 'ngozi', delta: 6 } }, result: 'Ngozi introduced you to everyone. Connections!' },
+      { label: 'Join a student association', desc: 'Meet people, learn the ropes, build your name.', effect: { label: 'Association meeting', flags: { joinedAssociation: true }, reputation: 3, needs: { social: 14 }, academics: 2, minutes: 60, relationship: { id: 'ngozi', delta: 6 } }, result: 'Ngozi introduced you to everyone. Connections! You are officially a member.' },
       { label: 'Volunteer at an event', desc: 'Help out, earn a small stipend.', effect: { label: 'Volunteer stipend', money: 1000, needs: { social: 12, energy: -8 }, minutes: 90 }, result: 'You helped run the event and got ₦1,000 stipend.' },
     ];
     case 'gate': return [

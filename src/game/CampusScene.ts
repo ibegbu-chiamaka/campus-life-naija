@@ -34,7 +34,7 @@ export interface SceneBridge {
 
 export interface Appearance {
   skin: string; hairStyle: string; hairColour: string;
-  top: string; bottom: string; shoes: string; female?: boolean;
+  top: string; bottom: string; shoes: string; female?: boolean; bag?: string;
 }
 
 export const hex = (c: string) => parseInt(c.replace('#', ''), 16);
@@ -116,7 +116,11 @@ export function drawPerson(scene: Phaser.Scene, a: Appearance, name: string, isP
   g.fillRoundedRect(-16, -46, 6, 18, 3); g.fillRoundedRect(10, -46, 6, 18, 3);
   g.fillStyle(skin, 1); g.fillCircle(-13, -27, 3.4); g.fillCircle(13, -27, 3.4);
   // bag strap for the player
-  if (isPlayer) { g.lineStyle(3, 0x273469, 1); g.lineBetween(-10, -47, 10, -28); }
+  if (isPlayer) {
+    const bag = hex(a.bag ?? '#273469');
+    g.lineStyle(3, bag, 1); g.lineBetween(-10, -47, 10, -28);
+    g.fillStyle(bag, 1); g.fillRoundedRect(6, -30, 11, 9, 3);
+  }
 
   // hair behind head (long styles)
   const hg = scene.add.graphics();
@@ -167,6 +171,7 @@ interface NpcEntity {
 export class CampusScene extends Phaser.Scene {
   private bridge!: SceneBridge;
   private character!: Character;
+  private bagColour?: string;
   private startPos = { gx: 34, gy: 36 };
   private player!: ReturnType<typeof drawPerson>;
   private pgx = 34; private pgy = 36;
@@ -182,8 +187,9 @@ export class CampusScene extends Phaser.Scene {
 
   constructor() { super('campus'); }
 
-  init(data: { character: Character; startPos: { gx: number; gy: number }; bridge: SceneBridge }) {
+  init(data: { character: Character; startPos: { gx: number; gy: number }; bridge: SceneBridge; bagColour?: string }) {
     this.character = data.character;
+    this.bagColour = data.bagColour;
     this.startPos = data.startPos;
     this.bridge = data.bridge;
     this.pgx = data.startPos.gx;
@@ -221,7 +227,7 @@ export class CampusScene extends Phaser.Scene {
     this.player = drawPerson(this, {
       skin: c.skin, hairStyle: c.hairStyle, hairColour: c.hairColour,
       top: c.topColour, bottom: c.bottomColour, shoes: c.shoeColour,
-      female: c.gender === 'Female',
+      female: c.gender === 'Female', bag: this.bagColour,
     }, c.nickname || c.firstName, true);
     this.place(this.player.container, this.pgx, this.pgy);
 
@@ -287,6 +293,23 @@ export class CampusScene extends Phaser.Scene {
 
   setPaused(p: boolean) { this.pausedGame = p; }
   getPos() { return { gx: this.pgx, gy: this.pgy }; }
+
+  /** Redraw the player with a new outfit (wardrobe equip). */
+  setOutfit(character: Character, bagColour?: string) {
+    this.character = character;
+    this.bagColour = bagColour;
+    if (!this.player) return;
+    const old = this.player.container;
+    const c = character;
+    this.player = drawPerson(this, {
+      skin: c.skin, hairStyle: c.hairStyle, hairColour: c.hairColour,
+      top: c.topColour, bottom: c.bottomColour, shoes: c.shoeColour,
+      female: c.gender === 'Female', bag: bagColour,
+    }, c.nickname || c.firstName, true);
+    this.place(this.player.container, this.pgx, this.pgy);
+    this.cameras.main.startFollow(this.player.container, true, 0.08, 0.08);
+    old.destroy();
+  }
 
   // ── World drawing ──────────────────────────────────────────────────────────
   private drawGround() {

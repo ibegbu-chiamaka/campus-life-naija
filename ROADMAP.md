@@ -16,8 +16,8 @@ never rebuild working systems.
 | 8 | Finance & student economy | ✅ Done — categorised wallet (income/expenses/by-category), weekly allowance by background + delay events, savings goal, 5 playable side hustles (tutoring, freelance design, snack selling, campus delivery, part-time shifts), expense scenarios |
 | 9 | Hostel & accommodation | ✅ Done — 4 accommodation types with semester fees/room assignment affecting sleep, comfort, hygiene, transport & events; roommate traits/interactions/events; furniture customisation drawn in the room interior |
 | 10 | Relationships & social life | 🟡 In progress — relationship scores, dialogue, **phone with 1:1 NPC chats, class group chat, notifications**; romance/rivals/associations depth pending |
-| 11 | Missions, stories & events | 🟡 Partial — 8-mission first-semester chain, random events, choice consequences; chapters/daily missions/campus events pending |
-| 12 | Inventory, shopping & customisation | 🟡 Partial — bag, usable items, campus shops; clothing equip, furniture placement pending |
+| 11 | Missions, stories & events | ✅ Done — 5 story chapters (24 missions with tracked objectives/rewards/reputation), 3 daily + 1 weekly rotating missions with claimable rewards, 6 choice storylines, 8-event campus calendar (orientation → end-of-semester) with registration, venue attendance and group-chat gist |
+| 12 | Inventory, shopping & customisation | ✅ Done — 42-item catalogue across 6 shop sections, quantities, phone ordering with next-day delivery, categorised bag with use/sell, wardrobe equip (top/bottom/shoes/bag) reflected on the character in campus + interiors, furniture place/remove with comfort only when placed |
 | 13 | Progression, semesters & graduation | ⬜ Pending — levels 100–500, semester results, achievements, graduation |
 | 14 | Polish, optimisation & release | 🟡 Ongoing — procedural music/SFX, mobile layout; sprite art, day/night, performance, landing page pending |
 
@@ -66,3 +66,32 @@ duplicated.
   (+₦600/day). Existing players keep University Hostel free; switching pays
   the semester fee. Roommate events (food, noise, NEPA, water, visitors,
   cleaning) and 7 buyable furniture items that appear in your room.
+
+## Phase 11 + 12 update
+
+- **Story chapters** — Chapter 1 Freshman Arrival (original 8 missions) plus
+  Chapters 2–5 (Finding Your Feet, Campus Life, Academic Pressure, The
+  University Experience): 16 more missions whose objectives track real
+  actions (lectures, study, hustles, events, quizzes, savings, reputation),
+  with progress bars, ₦ rewards, reputation gains and chapter celebrations
+  announced in the class group chat.
+- **Daily & weekly missions** — 3 rotating daily objectives and 1 weekly
+  objective, progress tracked from action counters, rewards claimed in the
+  Missions panel.
+- **Choice storylines** — lend-a-friend, rumour, party vs test, assignment
+  help, association invite, lost wallet: choices move money, relationships,
+  reputation, mood and academics, with follow-up notifications/gist.
+- **Campus events calendar** — Freshers Orientation (Day 2), Departmental
+  Week, Inter-Faculty Sports, Cultural Day, Talent Show, Association
+  Elections, Campus Party, End-of-Semester Celebration, repeating every
+  14 days. Register for reminders, go to the venue on the day, attend and
+  choose how you spend it (prizes at Talent/Sports).
+- **Shopping & wardrobe** — 42 items (ankara/senator wear, sneakers, bags,
+  textbooks/past questions with study boosts, power bank, earbuds, food,
+  toiletries, furniture) in Supermarket/Clothing/Bookshop/Electronics/
+  Food/Personal Care sections at the Campus Shops or Bag → Shop. Buy in
+  person or order by phone (+₦500, arrives tomorrow). Equip outfits in the
+  Wardrobe; your character's look updates on campus and indoors. Furniture
+  can be placed/removed in your room; comfort bonus only while placed.
+- **Reputation** stat shown in Profile, earned from missions, events,
+  storylines and good test scores.

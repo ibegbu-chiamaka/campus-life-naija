@@ -1,7 +1,7 @@
 import type { Character } from '../game/data';
 
 /** Live SVG preview that visibly reflects skin, hair and outfit choices. */
-export default function CharacterPreview({ c, size = 190 }: { c: Character; size?: number }) {
+export default function CharacterPreview({ c, size = 190, bagColour = '#273469' }: { c: Character; size?: number; bagColour?: string }) {
   const female = c.gender === 'Female';
   return (
     <svg width={size} height={size * 1.25} viewBox="0 0 160 200" role="img"
@@ -35,8 +35,8 @@ export default function CharacterPreview({ c, size = 190 }: { c: Character; size
       <circle cx="45" cy="132" r="8" fill={c.skin} />
       <circle cx="115" cy="132" r="8" fill={c.skin} />
       <rect x="52" y="78" width="56" height="48" rx="14" fill={c.topColour} />
-      <line x1="56" y1="80" x2="104" y2="122" stroke="#273469" strokeWidth="7" strokeLinecap="round" />
-      <rect x="96" y="112" width="22" height="18" rx="4" fill="#273469" />
+      <line x1="56" y1="80" x2="104" y2="122" stroke={bagColour} strokeWidth="7" strokeLinecap="round" />
+      <rect x="96" y="112" width="22" height="18" rx="4" fill={bagColour} />
       {/* head */}
       <circle cx="80" cy="52" r="27" fill={c.skin} />
       {/* hair on top */}

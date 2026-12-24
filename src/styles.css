@@ -418,3 +418,31 @@ p { line-height: 1.55; }
   .panel.phone { height: 96dvh; }
   .panel-body { padding: 18px 16px; }
 }
+
+/* ── Phase 11/12: shop, missions, overlap fixes ────────────────────────── */
+.shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.shop-item {
+  border: 2px solid #e3ecd9; background: #fff; border-radius: 18px;
+  padding: 14px; display: grid; gap: 8px; align-content: start;
+}
+.shop-item p { margin: 0; color: var(--muted); font-size: 0.88rem; line-height: 1.45; }
+.shop-item-head { display: flex; gap: 10px; align-items: center; }
+.shop-item-head > div { display: grid; flex: 1; min-width: 0; }
+.shop-item-head small { color: var(--muted); font-weight: 600; font-size: 0.76rem; }
+.shop-icon { font-size: 1.7rem; }
+.colour-dot {
+  width: 22px; height: 22px; border-radius: 50%; flex: none;
+  border: 2.5px solid rgba(0,0,0,0.15); display: inline-block;
+}
+.shop-item .price { color: var(--green); font-size: 1.05rem; }
+.mission-row .bar { min-width: 70px; }
+/* Panels sit above HUD; hide needs/mission cards while a panel is open so
+   nothing overlaps dialog text on small screens. */
+.game-shell.modal-open .needs-card,
+.game-shell.modal-open .mission-card { opacity: 0; pointer-events: none; }
+.needs-card, .mission-card { transition: opacity 0.15s; }
+.panel-body { overscroll-behavior: contain; scrollbar-gutter: stable; }
+@media (max-width: 560px) {
+  .shop-grid { grid-template-columns: 1fr; }
+  .panel { width: 96vw; }
+}
